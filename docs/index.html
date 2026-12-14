@@ -1,0 +1,264 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#090e14" />
+    <title>千卡训练手记 · Cluster Notes</title>
+    <meta
+      name="description"
+      content="千卡集群上的训练系统工程手记。从预训练、中训练到后训练，用交互式拓扑、并行分组和排障案例理解架构取舍。"
+    />
+    <link rel="icon" href="assets/logo.svg" />
+    <link rel="stylesheet" href="assets/site.css" />
+    <script defer src="assets/notes.js"></script>
+    <script defer src="assets/cluster.js"></script>
+    <script defer src="assets/stages.js"></script>
+    <script defer src="assets/topology.js"></script>
+    <script defer src="assets/system.js"></script>
+    <script defer src="assets/labs.js"></script>
+    <script defer src="assets/app.js"></script>
+  </head>
+  <body id="top">
+    <svg xmlns="http://www.w3.org/2000/svg" class="symbols" aria-hidden="true">
+      <symbol id="arrow" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7" /></symbol>
+      <symbol id="up-right" viewBox="0 0 24 24"><path d="M5.5 18.5l13-13m-12 0h12v12" /></symbol>
+      <symbol id="book" viewBox="0 0 24 24">
+        <path d="M12 6C9 4 5 4 2 5v14c3-1 7-1 10 1 3-2 7-2 10-1V5c-3-1-7-1-10 1v14" />
+      </symbol>
+      <symbol id="search" viewBox="0 0 24 24">
+        <circle cx="10.7" cy="10.7" r="7.5" />
+        <path d="m16 16 5 5" />
+      </symbol>
+      <symbol id="close" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6" /></symbol>
+      <symbol id="menu" viewBox="0 0 24 24"><path d="M3 7h18M3 17h18" /></symbol>
+      <symbol id="pause" viewBox="0 0 24 24"><path stroke-width="3.5" d="M8 6v12M16 6v12" /></symbol>
+      <symbol id="play" viewBox="0 0 24 24"><path d="m6 4 13 8-13 8z" /></symbol>
+      <symbol id="expand" viewBox="0 0 24 24"><path d="M4 9V4h5m6 0h5v5m0 6v5h-5M9 20H4v-5" /></symbol>
+      <symbol id="reset-icon" viewBox="0 0 24 24"><path d="M3 10a9 9 0 1 1 2 8M3 4v6h6" /></symbol>
+    </svg>
+    <header>
+      <div class="wrap bar">
+        <a class="logo" href="#top"
+          ><img alt="" width="33" height="33" src="assets/logo.svg" />Cluster Notes</a
+        >
+        <nav id="nav" aria-label="主导航">
+          <a href="#top" aria-current="location">概览</a><a href="#stages">训练阶段</a
+          ><a href="#architecture">集群架构</a><a href="#notes">排障手记</a>
+        </nav>
+        <div class="actions">
+          <button class="open-search" aria-label="搜索手记 (Ctrl+K)" title="搜索手记 (Ctrl+K)">
+            <svg><use href="#search" /></svg><kbd>Ctrl K</kbd>
+          </button>
+          <a
+            class="github"
+            href="https://github.com/yunhe12x"
+            target="_blank"
+            rel="noopener"
+            aria-label="在 GitHub 查看作者主页"
+          >
+            <svg viewBox="0 0 24 24" fill="currentColor" stroke="none">
+              <path
+                d="M12 .7A11.6 11.6 0 0 0 8.3 23.3c.6.1.8-.3.8-.6v-2.2C5.8 21.2 5 19 5 19c-.5-1.4-1.3-1.7-1.3-1.7-1-.8.1-.8.1-.8 1.2.1 1.8 1.2 1.8 1.2 1 1.8 2.8 1.3 3.5 1 .1-.8.4-1.3.8-1.6-2.7-.3-5.4-1.3-5.4-5.8 0-1.3.5-2.4 1.2-3.2-.1-.3-.5-1.5.2-3.2 0 0 1-.3 3.2 1.2a11.3 11.3 0 0 1 5.9 0C17.2 4.6 18.2 5 18.2 5c.7 1.7.3 2.9.2 3.2.7.8 1.2 1.9 1.2 3.2 0 4.5-2.8 5.5-5.4 5.8.5.3.8 1.1.8 2.2v3.3c0 .3.2.7.8.6A11.6 11.6 0 0 0 12 .7Z"
+              />
+            </svg>
+            GitHub<svg><use href="#up-right" /></svg>
+          </a>
+          <button class="menu" aria-label="主导航" aria-expanded="false" aria-controls="nav">
+            <svg><use href="#menu" /></svg>
+          </button>
+        </div>
+      </div>
+    </header>
+    <main>
+      <section class="hero">
+        <div class="wrap hero-inner">
+          <div class="intro">
+            <div class="kicker"><i></i>TRAINING SYSTEMS FIELD NOTES</div>
+            <h1>千卡训练手记<span>.</span></h1>
+            <p>
+              从预训练、中训练到后训练，记录我在千卡集群上<br
+                class="desktop"
+              />搭建训练架构、优化性能与排查故障的实践。
+            </p>
+            <div class="ctas">
+              <a class="button primary" href="#architecture"
+                >探索集群架构<svg><use href="#arrow" /></svg
+              ></a>
+              <a class="button" href="#notes"
+                ><svg><use href="#book" /></svg>阅读手记</a
+              >
+            </div>
+          </div>
+          <figure class="machine">
+            <canvas
+              id="cluster"
+              role="img"
+              aria-label="千卡集群示意图，16 个机柜，每柜 8 台八卡节点，光点表示示意通信流。"
+            ></canvas>
+            <figcaption>
+              <span class="indicator"></span>1,024 GPUs <b>·</b> 128 Nodes <b>/</b> 拓扑示意
+            </figcaption>
+            <div class="controls">
+              <button class="square" id="motion" aria-label="暂停数据流" title="暂停数据流">
+                <svg><use href="#pause" /></svg>
+              </button>
+              <button class="square" id="enlarge" aria-label="放大拓扑图" title="放大拓扑图">
+                <svg><use href="#expand" /></svg>
+              </button>
+            </div>
+          </figure>
+        </div>
+      </section>
+      <section class="wrap section" id="stages">
+        <div class="heading">
+          <h2>训练阶段</h2>
+          <span>TRAINING STAGES</span>
+        </div>
+        <div class="stages">
+          <a class="stage pre" href="#stage/pre">
+            <small>01 <em>/</em> PRE-TRAINING</small>
+            <h3>预训练</h3>
+            <p>数据管线 · 混合并行<span> · 容错恢复</span></p>
+            <svg class="go"><use href="#arrow" /></svg>
+          </a>
+          <a class="stage mid" href="#stage/mid">
+            <small>02 <em>/</em> MID-TRAINING</small>
+            <h3>中训练</h3>
+            <p><span>领域配比 · </span>长上下文 · 显存优化</p>
+            <svg class="go"><use href="#arrow" /></svg>
+          </a>
+          <a class="stage post" href="#stage/post">
+            <small>03 <em>/</em> POST-TRAINING</small>
+            <h3>后训练</h3>
+            <p>指令微调 · 强化学习<span> · 训推一致性</span></p>
+            <svg class="go"><use href="#arrow" /></svg>
+          </a>
+        </div>
+      </section>
+      <section class="wrap section" id="architecture">
+        <div class="heading">
+          <h2>集群架构</h2>
+          <span>CLUSTER ARCHITECTURE</span>
+          <div id="views" role="group" aria-label="架构视图">
+            <button aria-pressed="true">并行分组</button><button aria-pressed="false">系统架构</button>
+          </div>
+        </div>
+        <div id="system" hidden>
+          <div class="system-map">
+            <div class="line">
+              <h3>训练系统数据流</h3>
+              <span class="simulation">参考架构</span>
+            </div>
+            <div class="graph" role="group" aria-label="选择训练系统模块"></div>
+            <p>预训练和中训练从数据清单读入样本。在线强化学习沿紫色链路将轨迹送回训练引擎。</p>
+          </div>
+          <div class="node-info" aria-live="polite"></div>
+        </div>
+        <div class="lab">
+          <div class="config">
+            <div class="line">
+              <h3>混合并行配置</h3>
+              <button id="reset">
+                <svg><use href="#reset-icon" /></svg>重置
+              </button>
+            </div>
+            <p>分配 1,024 张 GPU，观察同一个 rank 的通信组如何变化。</p>
+            <div id="params"></div>
+            <div class="dp">数据并行 <b>DP</b><strong id="dp"></strong></div>
+            <code id="formula"></code>
+          </div>
+          <div class="map">
+            <div class="line">
+              <h3>通信组映射</h3>
+              <span class="simulation">示例拓扑</span>
+            </div>
+            <div id="groups" aria-label="通信组维度" role="group"></div>
+            <div id="grid" role="img"></div>
+            <div class="rank-row">
+              <label for="rank">Rank <output id="rank-value" for="rank">0</output></label>
+              <input type="range" id="rank" min="0" max="1023" value="0" />
+              <span id="members"></span>
+            </div>
+            <p id="explain" aria-live="polite"></p>
+            <details>
+              <summary>如何读图与计算分组</summary>
+              <p>
+                每个方格是一张 GPU。相邻 8 格组成一台节点，按从左到右、从上到下编号。白色表示选中的
+                rank，彩色表示同组的其他 rank。
+              </p>
+              <p>
+                采用稠密模型的示例映射，依次按 TP、CP、PP、DP
+                从快到慢编号。固定其余坐标，只改变一个维度，就能找到对应通信组。这里的 DP
+                只计算独立数据副本，不含 CP，也不代表框架中所有梯度同步组。
+              </p>
+              <p>
+                单次更新的全局样本数 = 每副本微批样本数 × 累积微批数 ×
+                DP。实际部署还要检查模型能否整除、显存余量与物理互联。
+              </p>
+              <a
+                href="https://docs.nvidia.com/megatron/parallelism-guide/context-parallel"
+                target="_blank"
+                rel="noopener"
+                >Megatron Core · 上下文并行 ↗</a
+              >
+            </details>
+          </div>
+        </div>
+      </section>
+      <section class="wrap section" id="notes">
+        <div class="heading">
+          <h2>排障手记</h2>
+          <span>DEBUGGING NOTES</span>
+        </div>
+        <div class="filters">
+          <div role="group" id="filters" aria-label="按训练阶段筛选"></div>
+          <button class="open-search">
+            <svg><use href="#search" /></svg>搜索手记
+          </button>
+        </div>
+        <div id="entries"></div>
+      </section>
+    </main>
+    <footer>
+      <div class="wrap">
+        <span>Cluster Notes <b>/</b> 训练系统工程手记</span><a href="#top">回到顶部 ↑</a>
+      </div>
+    </footer>
+    <dialog id="reader" aria-labelledby="title">
+      <div class="dialog-head">
+        <span id="meta"></span
+        ><button class="square dismiss" aria-label="关闭">
+          <svg><use href="#close" /></svg>
+        </button>
+      </div>
+      <article id="article"></article>
+    </dialog>
+    <dialog id="finder" aria-label="搜索手记">
+      <div class="searchbox">
+        <svg><use href="#search" /></svg
+        ><input
+          id="query"
+          type="search"
+          autocomplete="off"
+          placeholder="搜索手记、技术关键词…"
+          aria-label="搜索手记"
+          autofocus
+        /><button class="square dismiss" aria-label="关闭">
+          <svg><use href="#close" /></svg>
+        </button>
+      </div>
+      <div id="results"></div>
+    </dialog>
+    <dialog id="detail" aria-label="千卡集群拓扑图">
+      <div class="dialog-head">
+        <span>集群拓扑 · 示例配置</span
+        ><button class="square dismiss" aria-label="关闭">
+          <svg><use href="#close" /></svg>
+        </button>
+      </div>
+      <canvas id="zoom" role="img" aria-label="16 个计算机柜和通信链路"></canvas>
+      <p>16 个机柜 × 每柜 8 台节点 × 每台 8 张 GPU = 1,024 张 GPU</p>
+    </dialog>
+  </body>
+</html>
