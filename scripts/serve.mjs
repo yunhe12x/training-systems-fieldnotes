@@ -11,8 +11,9 @@ const types = {
 const port = Number(process.env.PORT || 4173)
 const server = createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost')
-  const path = url.pathname === '/' ? '/index.html' : url.pathname
-  if (/^\/(index\.html|assets\/[a-z0-9-]+\.(css|js|svg))$/.test(path)) {
+  const directoryIndexes = { '/': '/index.html', '/systems/': '/systems/index.html' }
+  const path = directoryIndexes[url.pathname] ?? url.pathname
+  if (/^\/(index\.html|systems\/[a-z0-9-]+\.html|assets\/[a-z0-9-]+\.(css|js|svg))$/.test(path)) {
     try {
       const data = await readFile(new URL('../docs' + path, import.meta.url))
       res.writeHead(200, {

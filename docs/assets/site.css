@@ -1330,6 +1330,78 @@ article .entry p {
 article h2 {
   text-wrap: balance;
 }
+.case-heading {
+  justify-content: space-between;
+}
+.case-link {
+  height: 38px;
+  font-size: 14px;
+  padding-inline: 14px;
+}
+.case-results, .case-topics {
+  display: grid;
+  gap: 12px;
+}
+.case-results {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.case-results > div {
+  background: radial-gradient(ellipse at 100% 25%, #183633, transparent 64%), #101922;
+  border: 1px solid #294744;
+  border-radius: 9px;
+  padding: 15px 18px;
+  display: flex;
+  align-items: center;
+  gap: 18px;
+}
+.case-value {
+  color: var(--mint);
+  font: 700 clamp(1.45rem, 2.8vw, 2.35rem) var(--mono);
+}
+.case-results h3 {
+  font-size: clamp(.9rem, 1.4vw, 1.1rem);
+}
+.case-caption {
+  color: var(--muted);
+  font-size: 13px;
+  margin: 10px 0 18px;
+}
+.case-topics {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+.case-topics a {
+  position: relative;
+  display: grid;
+  gap: 4px;
+  padding: 14px 32px 14px 14px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.case-topics a:hover {
+  border-color: var(--mint);
+}
+.case-topics span {
+  color: var(--muted);
+  font-size: 13px;
+}
+.case-topics svg {
+  position: absolute;
+  right: 10px;
+  top: 12px;
+  width: 16px;
+  color: var(--mint);
+}
+@media (max-width: 800px) {
+  .case-topics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 520px) {
+  .case-results > div { display: grid; gap: 6px; padding: 12px; }
+  .case-link { padding: 0 9px; font-size: 12px; }
+  .case-heading { gap: 8px; }
+  .case-heading h2 { font-size: 20px; }
+  .case-heading .button svg { width: 16px; }
+}
 [hidden] {
   display: none !important;
 }

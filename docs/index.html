@@ -43,8 +43,8 @@
           ><img alt="" width="33" height="33" src="assets/logo.svg" />Cluster Notes</a
         >
         <nav id="nav" aria-label="主导航">
-          <a href="#top" aria-current="location">概览</a><a href="#stages">训练阶段</a
-          ><a href="#architecture">集群架构</a><a href="#notes">排障手记</a>
+          <a href="#top" aria-current="location">概览</a><a href="#case-study">工程案例</a
+          ><a href="#stages">训练阶段</a><a href="#architecture">集群架构</a><a href="#notes">排障手记</a>
         </nav>
         <div class="actions">
           <button class="open-search" aria-label="搜索手记 (Ctrl+K)" title="搜索手记 (Ctrl+K)">
@@ -77,16 +77,16 @@
             <div class="kicker"><i></i>TRAINING SYSTEMS FIELD NOTES</div>
             <h1>千卡训练手记<span>.</span></h1>
             <p>
-              从预训练、中训练到后训练，记录我在千卡集群上<br
+              NV／PPU 混训、DeepSpeed 优化与 PB 级数据供给。<br
                 class="desktop"
-              />搭建训练架构、优化性能与排查故障的实践。
+              />这里记录我搭建与调试训练平台的实践。
             </p>
             <div class="ctas">
               <a class="button primary" href="#architecture"
                 >探索集群架构<svg><use href="#arrow" /></svg
               ></a>
-              <a class="button" href="#notes"
-                ><svg><use href="#book" /></svg>阅读手记</a
+              <a class="button" href="systems/index.html"
+                ><svg><use href="#book" /></svg>工程案例</a
               >
             </div>
           </div>
@@ -108,6 +108,28 @@
               </button>
             </div>
           </figure>
+        </div>
+      </section>
+      <section class="wrap section" id="case-study" aria-labelledby="case-heading">
+        <div class="heading case-heading"><h2 id="case-heading">平台工程案例</h2>
+          <a class="button case-link" href="systems/index.html">查看全链路案例 <svg><use href="#arrow" /></svg></a>
+        </div>
+        <div class="case-results">
+          <div>
+            <span class="case-value">NV</span>
+            <h3>同构对照快于 DeepSpeed 基线</h3>
+          </div>
+          <div>
+            <span class="case-value">82%</span>
+            <h3>NV／PPU 混训 · 理论性能上限占比</h3>
+          </div>
+        </div>
+        <p class="case-caption">项目结果。对照条件、提升幅度与 82% 的上限计算口径待补录。</p>
+        <div class="case-topics" aria-label="技术专题">
+          <a href="systems/fabric.html"><strong>异构训练</strong><span>分层张量传输与 DeepSpeed 优化</span><svg><use href="#up-right" /></svg></a>
+          <a href="systems/precision.html"><strong>算子精度</strong><span>数值回归与多版本兼容</span><svg><use href="#up-right" /></svg></a>
+          <a href="systems/data.html"><strong>PB 级数据</strong><span>数据调度与多层存储带宽</span><svg><use href="#up-right" /></svg></a>
+          <a href="systems/speculative.html"><strong>草稿模型</strong><span>推测解码验证与服务落地</span><svg><use href="#up-right" /></svg></a>
         </div>
       </section>
       <section class="wrap section" id="stages">

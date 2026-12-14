@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0a1017">
+  <meta name="description" content="千卡训练平台的全链路项目案例。NV／PPU 异构训练、DeepSpeed 对照、算子精度、PB 级数据与推测解码。">
+  <title>千卡训练平台工程案例 · Cluster Notes</title>
+  <link rel="icon" href="../assets/logo.svg">
+  <link rel="stylesheet" href="../assets/deep-dive.css">
+  <script defer src="../assets/platform.js"></script>
+</head>
+<body>
+  <header class="deep-bar"><div>
+    <a class="deep-brand" href="../index.html"><img src="../assets/logo.svg" alt="" width="28" height="28">Cluster Notes</a>
+    <nav aria-label="主导航"><a href="../index.html#architecture">并行分组</a><a href="#chapters">技术专题</a><a href="../index.html#notes">排障手记</a></nav>
+  </div></header>
+  <main class="deep-wrap">
+    <section class="deep-hero">
+      <p class="eyebrow">TRAINING PLATFORM / ENGINEERING CASE</p>
+      <h1>千卡训练平台工程案例</h1>
+      <p class="deep-lead">我参与搭建的平台覆盖预训练、中训练和后训练，工作横跨 NV 与 PPU 设备接入、张量通信、算子精度、PB 级数据调度，以及部署到生成端的草稿模型与推测解码。</p>
+    </section>
+    <section aria-labelledby="results-heading">
+      <h2 id="results-heading">项目结果</h2>
+      <div class="proof-grid">
+        <div><div class="main-stat">NV</div><h3>同构对照快于 DeepSpeed 基线</h3><p>提升幅度与测试配置待补录。</p></div>
+        <div><div class="main-stat">82%</div><h3>NV／PPU 混训 · 理论性能上限占比</h3><p>上限定义、卡型比例与统计窗口待补录。</p></div>
+      </div>
+      <p class="dim">下文的运行场景、参数、时间线和接口采用参考设计。各专题给出了测试口径和记录字段。</p>
+    </section>
+    <section aria-labelledby="flow-heading">
+      <h2 id="flow-heading">同一个平台如何承接三类训练任务</h2>
+      <p>切换任务，再点击数据、执行、状态、验收四个环节。每个环节都有具体输入和交付物。</p>
+      <div class="deep-controls" id="workloads" role="group" aria-label="训练任务">
+        <button type="button" data-workload="pre" aria-pressed="true">基座预训练</button>
+        <button type="button" data-workload="mid" aria-pressed="false">领域继续训练</button>
+        <button type="button" data-workload="post" aria-pressed="false">在线后训练</button>
+      </div>
+      <div class="flow-map" id="flow-map" role="group" aria-label="查看训练平台环节"></div>
+      <div class="flow-detail plate" id="flow-detail" aria-live="polite"></div>
+      <noscript><p>启用 JavaScript 可切换任务。下方的四个专题可以直接阅读。</p></noscript>
+    </section>
+    <section aria-labelledby="trace-heading">
+      <h2 id="trace-heading">跨层排障演练</h2>
+      <p>三个现象都可能出现在换设备、换数据或换模型后的第一次扩容。切换事件，查看同一监控窗口该怎样解释。</p>
+      <div class="deep-controls" id="incidents" role="group" aria-label="故障样例">
+        <button type="button" data-incident="fabric" aria-pressed="true">跨域通信变慢</button>
+        <button type="button" data-incident="data" aria-pressed="false">数据供给断流</button>
+        <button type="button" data-incident="precision" aria-pressed="false">训练损失漂移</button>
+      </div>
+      <div class="plate" id="incident" aria-live="polite"></div>
+    </section>
+    <section id="chapters" aria-labelledby="chapters-heading">
+      <h2 id="chapters-heading">技术专题</h2>
+      <div class="chapter-grid">
+        <a class="chapter-card" href="fabric.html"><small>TRAINING RUNTIME</small><h3>异构训练与 DeepSpeed 优化 ↗</h3><p>从机内和跨机集合通信，到跨厂商张量传输、通信重叠与可复现性能基线。</p></a>
+        <a class="chapter-card" href="precision.html"><small>NUMERICAL CORRECTNESS</small><h3>全栈版本与算子精度 ↗</h3><p>沿算子、微批、分布式更新和恢复边界，定位第一次数值偏差。</p></a>
+        <a class="chapter-card" href="data.html"><small>DATA PLANE</small><h3>PB 级数据供给 ↗</h3><p>数据快照、分片计划、多层存储、带宽与元数据预算、断点续训。</p></a>
+        <a class="chapter-card" href="speculative.html"><small>GENERATION RUNTIME</small><h3>草稿模型与推测解码 ↗</h3><p>比较独立草稿、EAGLE、MTP 和查表方案，观察目标模型验证、缓存回滚与收益拐点。</p></a>
+      </div>
+    </section>
+  </main>
+  <footer><div class="deep-wrap"><a href="../index.html">返回千卡训练手记</a></div></footer>
+</body>
+</html>

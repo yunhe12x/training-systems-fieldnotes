@@ -101,8 +101,54 @@ try {
     await click('#reader a[href="#architecture"]')
     assert.ok(!(await pick('#reader').isVisible()))
     await page.waitForURL('**#architecture')
+
+    await click('.ctas a[href="systems/index.html"]')
+    await page.waitForURL('**/systems/index.html')
+    assert.equal(await pick('.chapter-card').count(), 4)
+    assert.match(await pick('.proof-grid').textContent(), /82%/)
+    await click('[data-workload=post]')
+    await click('#flow-map button:nth-child(2)')
+    assert.match(await pick('#flow-detail').textContent(), /behavior_logp/)
+    await click('[data-incident=data]')
+    assert.match(await pick('#incident').textContent(), /46/)
+    await checkWidth()
+
+    const chapterLinks = await pick('.chapter-card').evaluateAll((list) => list.map((a) => a.href))
+    for (const url of chapterLinks) {
+      const response = await page.goto(url)
+      assert.ok(response?.ok())
+      assert.equal(await pick('main h1').count(), 1)
+      await checkWidth()
+      const anchors = await pick('.deep-nav a[href^="#"]').evaluateAll((list) =>
+        list.every((a) => !!document.getElementById(a.hash.slice(1))),
+      )
+      assert.ok(anchors, 'broken section anchor in ' + url)
+      if (url.endsWith('/fabric.html')) {
+        assert.match(await pick('#budget-efficiency').textContent(), /82%/)
+        await pick('#cross-domain-ms').press('End')
+        assert.match(await pick('#budget-step').textContent(), /123 ms/)
+        assert.match(await pick('#budget-efficiency').textContent(), /66\.7%/)
+      } else if (url.endsWith('/data.html')) {
+        await pick('#data-cache').press('Home')
+        assert.match(await pick('#data-result').textContent(), /22 GiB\/s/)
+      } else if (url.endsWith('/precision.html')) {
+        await pick('#logit-gap').press('Home')
+        assert.equal(await pick('#correct-value').textContent(), await pick('#fault-value').textContent())
+      } else if (url.endsWith('/speculative.html')) {
+        await click('#verify-next')
+        assert.equal(await pick('.token.rejected').count(), 1)
+        await click('#verify-next')
+        assert.equal(await pick('#commit-row .token').count(), 3)
+        await click('[data-mode=all]')
+        await click('#verify-next')
+        await click('#verify-next')
+        assert.equal(await pick('#commit-row .token').count(), 5)
+        await pick('#probability').press('Home')
+        assert.match(await pick('#gain-result').textContent(), /0\.50×/)
+      }
+    }
     await page.close()
-    console.log('OK · ' + width + 'px · ' + links.length + ' notes')
+    console.log('OK · ' + width + 'px · ' + links.length + ' notes · ' + chapterLinks.length + ' chapters')
   }
   assert.deepEqual(failures, [])
 } finally {

@@ -2,11 +2,18 @@
 
 **[在线阅读](https://yunhe12x.github.io/training-systems-fieldnotes/)** · [集群架构](https://yunhe12x.github.io/training-systems-fieldnotes/#architecture) · [排障手记](https://yunhe12x.github.io/training-systems-fieldnotes/#notes)
 
+**[全链路工程案例](https://yunhe12x.github.io/training-systems-fieldnotes/systems/index.html)** 记录 NV 同构对照与 NV／PPU 混训的项目结果，并把训练平台拆成可以逐步查看的工作流。四个专题包含参考架构、验收方法和模拟演练。
+
+- [异构训练与 DeepSpeed 优化](docs/systems/fabric.html)
+- [全栈版本与算子精度](docs/systems/precision.html)
+- [PB 级数据调度与多层存储](docs/systems/data.html)
+- [草稿模型和推测解码](docs/systems/speculative.html)
+
 我把搭建训练系统时反复遇到的问题整理成这本手记。一个训练步慢了，怎么找到最晚到达同步点的那张卡？长文档开始混入后，为什么某个流水线级先耗尽显存？在线采样的回答，究竟来自哪一版策略？
 
 下载仓库后打开 [docs/index.html](docs/index.html) 即可离线阅读。页面包含三段训练流程、可调整的通信组、系统数据流和排障实验。无需安装依赖或连接 GPU。
 
-![千卡训练手记首页，展示机柜拓扑和预训练、中训练、后训练三个入口](preview.png)
+![千卡训练手记首页，展示机柜拓扑、两项项目结果和四个技术专题入口](preview.png)
 
 ## 从哪里开始
 

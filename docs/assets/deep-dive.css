@@ -1,0 +1,182 @@
+:root {
+  color-scheme: dark;
+  --bg: #0a1017;
+  --ink: #eef5fa;
+  --sub: #b0bece;
+  --dim: #8fa5b9;
+  --line: #293a48;
+  --pane: #111c26;
+  --accent: #67edcc;
+  --blue: #89baff;
+  --purple: #c7a7ff;
+  --warm: #ffbb80;
+  --mono: Consolas, "SFMono-Regular", monospace;
+  font: 17px/1.75 Inter, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  color: var(--ink);
+  background: var(--bg);
+  scroll-padding-top: 90px;
+}
+* {box-sizing: border-box}
+body {margin: 0}
+a {color: var(--accent); text-underline-offset: .2em}
+a:hover {color: #c5fff1}
+:focus-visible {outline: 2px solid var(--accent); outline-offset: 4px}
+img {max-width:100%}
+.deep-bar {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  border-bottom: 1px solid var(--line);
+  background: #0a1017f2;
+  backdrop-filter: blur(12px);
+}
+.deep-bar > div, .deep-bar:not(:has(> div)) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 26px;
+  padding: 13px max(5%, calc((100% - 1150px) / 2));
+}
+.deep-bar a {text-decoration: none; font-size: .88rem}
+.deep-brand {display: inline-flex; align-items: center; gap: 10px; font-weight: 700; color: var(--ink)}
+.deep-bar nav {display: flex; flex-wrap: wrap; gap: 6px 20px}
+.deep-wrap {width: min(90%,1150px); margin: 0 auto; padding-bottom: 60px}
+.deep-hero {padding: clamp(44px, 8vw, 96px) 0 clamp(30px, 5vw, 55px); border-bottom: 1px solid var(--line)}
+.eyebrow {font: .83rem/1.5 var(--mono); color: var(--accent); letter-spacing: .08em; font-weight: 700}
+h1,h2,h3 {line-height: 1.3; text-wrap: balance}
+h1 {font-size: clamp(2.05rem, 5vw, 3.9rem); margin: 13px 0 20px; letter-spacing: -.026em}
+h2 {font-size: clamp(1.55rem,3.1vw,2.3rem); margin: 0 0 20px}
+h3 {font-size: 1.13rem; margin: 25px 0 8px}
+.deep-lead {max-width: 55rem; color: var(--sub); font-size: clamp(1rem, 2vw, 1.24rem); margin: 0}
+.deep-wrap article > section, .deep-wrap > section:not(.deep-hero) {padding: 42px 0; border-bottom: 1px solid var(--line)}
+.deep-wrap p {overflow-wrap: break-word}
+article p {max-width: 76ch}
+.dim {color: var(--dim)}
+.callout {
+  border: 1px solid #34554f;
+  border-left: 4px solid var(--accent);
+  background: #10231f;
+  padding: 14px 20px;
+  border-radius: 9px;
+  margin: 20px 0;
+}
+.callout > :first-child {margin-top: 0}
+.callout > :last-child {margin-bottom: 0}
+.deep-nav, .next-chapters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 23px;
+  padding: 16px 0;
+  border-bottom: 1px solid var(--line);
+}
+.next-chapters {margin-top: 34px; border-bottom: 0}
+.deep-nav a,.next-chapters a {font-size: .9rem}
+.plate {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: clamp(15px,3vw,26px);
+  margin: 16px 0;
+  background: var(--pane);
+}
+.plate > :first-child {margin-top: 0}
+.plate > :last-child {margin-bottom: 0}
+.split {display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 16px}
+.steps {padding-left: 1.45em}
+.steps li, article li {margin: 8px 0; padding-left: .25em}
+li::marker {color: var(--accent)}
+.table-scroll {overflow-x: auto; margin: 18px 0}
+table {border-collapse: collapse; width: 100%; font-size: .91rem}
+th,td {text-align: left; vertical-align: top; padding: 12px 13px; border: 1px solid var(--line)}
+thead th {background: #17313a; color: var(--ink)}
+tbody tr:nth-child(even) {background:#101923}
+code,kbd,pre {font-family: var(--mono); color:#a4efd9}
+pre {white-space: pre-wrap; overflow-wrap: anywhere; background:#070d13; border:1px solid var(--line); border-radius: 8px; padding: 16px; font-size:.88rem}
+:not(pre) > code {overflow-wrap: anywhere}
+figure {margin: 20px 0}
+figcaption, .refs {color: var(--sub); font-size:.91rem}
+svg {display: block; max-width:100%; height:auto}
+details {background: var(--pane); margin: 15px 0; padding: 14px 17px; border: 1px solid var(--line); border-radius: 8px}
+summary {font-weight: 600; cursor: pointer}
+footer {padding: 20px 0 28px; border-top: 1px solid var(--line); font-size: .9rem; color: var(--dim)}
+footer .deep-wrap {padding-bottom:0}
+.deep-controls {display: flex; gap: 8px; flex-wrap: wrap; margin: 16px 0}
+button,select,input {font: inherit}
+.deep-controls button, .token-actions button {
+  padding: 6px 14px;
+  color: var(--sub);
+  background: #121e28;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  cursor: pointer;
+}
+.deep-controls button[aria-pressed=true], .token-actions button:hover {
+  color: var(--accent);
+  border-color: var(--accent);
+  background: #11312e;
+}
+.token-actions button:disabled {opacity: .5; cursor: default}
+.flow-map {display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 28px; margin: 18px 0}
+.flow-map button {
+  position: relative;
+  color: var(--ink);
+  text-align: left;
+  line-height:1.45;
+  padding: 14px;
+  background: #101d28;
+  border: 1px solid #375166;
+  border-radius: 8px;
+  cursor: pointer;
+}
+.flow-map button::after {content: "→";position: absolute; left: calc(100% + 7px); top: 33%; color: var(--dim)}
+.flow-map button:last-child::after {display: none}
+.flow-map button span {display: block; color: var(--dim); font: .76rem var(--mono); margin-bottom: 5px}
+.flow-map button[aria-pressed=true] {border-color: var(--accent); background:#15322f}
+.flow-detail {min-height: 8rem}
+.flow-detail a {display: inline-block; margin-top: 9px}
+.chapter-grid, .proof-grid {display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 15px}
+.chapter-card, .proof-grid > div {
+  display: block;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 22px;
+  text-decoration: none;
+  color: var(--ink);
+  background: radial-gradient(ellipse at right top,#173c3e 0,transparent 60%),var(--pane);
+}
+.chapter-card:hover {border-color: var(--accent); color:var(--ink); background-color:#182531}
+.chapter-card h3, .proof-grid h3 {margin: 5px 0 10px}
+.chapter-card p,.proof-grid p {margin:0; color:var(--sub); font-size:.92rem}
+.chapter-card small {color:var(--accent); font: .78rem var(--mono)}
+.main-stat {color: var(--accent); font: 700 clamp(2rem,5vw,3rem)/1.1 var(--mono)}
+.trace-rows {display:grid; gap:8px; margin: 16px 0}
+.trace-row {display:grid; grid-template-columns: minmax(92px, 142px) 1fr 62px; align-items:center; gap:12px; font-size:.85rem}
+.trace-track {background:#09111a; border-radius:3px; height:16px}
+.trace-track i {display:block; background:var(--blue); border-radius:inherit; height:100%; transition:width .15s}
+.trace-row.highlight .trace-track i {background:var(--warm)}
+.trace-row output {text-align:right; font-family:var(--mono)}
+.tokens {display: flex; gap:8px; flex-wrap:wrap; min-height: 40px}
+.token {display:inline-block; border-radius:6px; padding:5px 9px; border:1px solid #476176; background:#142637}
+.token.accepted {border-color:#53c3a5; background:#15362f}
+.token.rejected {border-color:#cf8d65; background:#382722}
+.token.discarded {color:#b7a49e; text-decoration:line-through}
+.token.target {border-color:#9d80d6; background:#2a233f}
+.token-actions {display:flex;flex-wrap:wrap;gap:8px;margin-top:14px}
+.spec-metrics {display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:12px; margin:14px 0}
+.spec-metrics label {color:var(--sub)}
+.spec-metrics input {width:100%; accent-color:var(--accent)}
+.spec-metrics output {color:var(--accent);font-family:var(--mono)}
+@media(max-width: 660px) {
+  :root {font-size: 16px}
+  .deep-bar nav {gap: 6px 14px}
+  .split,.proof-grid,.chapter-grid {grid-template-columns:1fr}
+  .flow-map {grid-template-columns: repeat(2,minmax(0,1fr)); gap:14px}
+  .flow-map button::after {display:none}
+  .trace-row {gap:7px;grid-template-columns: minmax(70px,110px) 1fr 48px}
+  .spec-metrics {grid-template-columns:1fr}
+  .deep-wrap article > section,.deep-wrap > section:not(.deep-hero) {padding:28px 0}
+  .table-scroll table {min-width:520px}
+}
+@media(prefers-reduced-motion: reduce) {
+  *,*::before,*::after {transition:none!important;scroll-behavior:auto!important}
+}
