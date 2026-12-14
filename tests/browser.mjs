@@ -1,13 +1,17 @@
 import assert from 'node:assert/strict'
 import { chromium } from 'playwright-core'
 
-const root = new URL('../docs/index.html', import.meta.url).href
+const root = process.env.SITE_URL || new URL('../docs/index.html', import.meta.url).href
 const browser = await chromium.launch({ channel: process.env.BROWSER_CHANNEL || 'msedge' })
 const failures = []
 try {
   for (const width of [1440, 1024, 390, 320]) {
     const page = await browser.newPage({ viewport: { width, height: 880 }, reducedMotion: 'reduce' })
     page.setDefaultTimeout(3000)
+    page.setDefaultNavigationTimeout(20000)
+    page.on('response', (response) => {
+      if (response.status() >= 400) failures.push(response.status() + ' ' + response.url())
+    })
     page.on('pageerror', (error) => failures.push(error.message))
     page.on('requestfailed', (req) => failures.push(req.url()))
     const pick = (selector) => page.locator(selector)

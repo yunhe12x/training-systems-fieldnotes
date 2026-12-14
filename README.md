@@ -1,8 +1,10 @@
 # 千卡训练手记 · Cluster Notes
 
+**[在线阅读](https://yunhe12x.github.io/training-systems-fieldnotes/)** · [集群架构](https://yunhe12x.github.io/training-systems-fieldnotes/#architecture) · [排障手记](https://yunhe12x.github.io/training-systems-fieldnotes/#notes)
+
 我把搭建训练系统时反复遇到的问题整理成这本手记。一个训练步慢了，怎么找到最晚到达同步点的那张卡？长文档开始混入后，为什么某个流水线级先耗尽显存？在线采样的回答，究竟来自哪一版策略？
 
-**直接打开 [docs/index.html](docs/index.html) 即可离线阅读。** 页面包含三段训练流程、可调整的通信组、系统数据流和排障实验。无需安装依赖或连接 GPU。
+下载仓库后打开 [docs/index.html](docs/index.html) 即可离线阅读。页面包含三段训练流程、可调整的通信组、系统数据流和排障实验。无需安装依赖或连接 GPU。
 
 ![千卡训练手记首页，展示机柜拓扑和预训练、中训练、后训练三个入口](preview.png)
 
@@ -41,7 +43,7 @@ npm run dev
 
 - `npm test` 检查并行组划分、默认映射与生成文件的一致性。
 - `npm run test:browser` 通过 Playwright 在已安装的 Edge 中验证桌面端、窄屏、搜索、弹窗、实验和直达链接。也可以设置 `BROWSER_CHANNEL=chrome` 使用本机 Chrome。
-- `docs/` 是完整静态站点。路径均相对站点目录，可将其作为 GitHub Pages 的发布目录。
+- 推送至 `main` 后，[GitHub Actions](https://github.com/yunhe12x/training-systems-fieldnotes/actions/workflows/pages.yml) 会重新生成手记、执行测试，并将 `docs/` 发布到 GitHub Pages。将 `SITE_URL` 设为线上首页的完整地址后运行 `npm run test:browser` 即可复测线上站点。
 
 ## 文件导航
 
