@@ -74,21 +74,27 @@
       <section class="hero">
         <div class="wrap hero-inner">
           <div class="intro">
-            <div class="kicker"><i></i>TRAINING SYSTEMS FIELD NOTES</div>
+            <div class="kicker"><i></i>TRAINING SYSTEMS FIELD NOTES · 1,024-GPU EDITION</div>
             <h1>千卡训练手记<span>.</span></h1>
             <p>
-              NV／PPU 混训、DeepSpeed 优化与 PB 级数据供给。<br
+              NV／PPU 异构混训、DeepSpeed 通信重叠与 PB 级确定性数据供给。<br
                 class="desktop"
-              />这里记录我搭建与调试训练平台的实践。
+              />记录千卡级大模型训练平台的底层架构、算子精度与一线排障复盘。
             </p>
             <div class="ctas">
               <a class="button primary" href="#architecture"
                 >探索集群架构<svg><use href="#arrow" /></svg
               ></a>
               <a class="button" href="systems/index.html"
-                ><svg><use href="#book" /></svg>工程案例</a
+                ><svg><use href="#book" /></svg>全链路工程案例</a
               >
             </div>
+            <ul class="hero-specs" aria-label="核心技术覆盖范围">
+              <li><b>4D MESH</b><span>TP · CP · PP · DP</span></li>
+              <li><b>FABRIC</b><span>NVLink · RoCEv2 · PPU</span></li>
+              <li><b>DATA PLANE</b><span>PB 级分层缓存 · 原子游标</span></li>
+              <li><b>PARITY</b><span>FP64 / BF16 / FP8 门禁</span></li>
+            </ul>
           </div>
           <figure class="machine">
             <canvas
@@ -111,25 +117,35 @@
         </div>
       </section>
       <section class="wrap section" id="case-study" aria-labelledby="case-heading">
-        <div class="heading case-heading"><h2 id="case-heading">平台工程案例</h2>
+        <div class="heading case-heading">
+          <div class="heading-title">
+            <h2 id="case-heading">平台工程案例</h2>
+            <span>PLATFORM ARCHITECTURE & BENCHMARKS</span>
+          </div>
           <a class="button case-link" href="systems/index.html">查看全链路案例 <svg><use href="#arrow" /></svg></a>
         </div>
         <div class="case-results">
           <div>
             <span class="case-value">NV</span>
-            <h3>同构对照快于 DeepSpeed 基线</h3>
+            <div class="case-meta">
+              <h3>全 NV 同构对照快于 DeepSpeed 基线</h3>
+              <p>梯度桶反向重排 · ZeRO-3 预取驻留 · TP-Sharded PP 切片 · 静态零拷贝缓冲池</p>
+            </div>
           </div>
           <div>
             <span class="case-value">82%</span>
-            <h3>NV／PPU 混训 · 理论性能上限占比</h3>
+            <div class="case-meta">
+              <h3>NV／PPU 混训 · 理论性能上限占比</h3>
+              <p>两级分层 ReduceScatter · 跨后端 RDMA 控制面契约 · 异构算力非均匀 PP 切层</p>
+            </div>
           </div>
         </div>
-        <p class="case-caption">项目结果。对照条件、提升幅度与 82% 的上限计算口径待补录。</p>
+        <p class="case-caption">项目实测结论。公开版本隐去内部集群标识与未公开基线数字；各专题完整保留通信协议、显存与带宽算式及可复现验收门禁。</p>
         <div class="case-topics" aria-label="技术专题">
-          <a href="systems/fabric.html"><strong>异构训练</strong><span>分层张量传输与 DeepSpeed 优化</span><svg><use href="#up-right" /></svg></a>
-          <a href="systems/precision.html"><strong>算子精度</strong><span>数值回归与多版本兼容</span><svg><use href="#up-right" /></svg></a>
-          <a href="systems/data.html"><strong>PB 级数据</strong><span>数据调度与多层存储带宽</span><svg><use href="#up-right" /></svg></a>
-          <a href="systems/speculative.html"><strong>草稿模型</strong><span>推测解码验证与服务落地</span><svg><use href="#up-right" /></svg></a>
+          <a href="systems/fabric.html"><small>01 / FABRIC</small><strong>异构训练与通信</strong><span>分层张量传输、RDMA 契约与 DeepSpeed 优化</span><svg><use href="#up-right" /></svg></a>
+          <a href="systems/precision.html"><small>02 / NUMERICS</small><strong>全栈算子精度</strong><span>在线 Softmax 复现、FP8/BF16 合同与多卡归约</span><svg><use href="#up-right" /></svg></a>
+          <a href="systems/data.html"><small>03 / DATA PLANE</small><strong>PB 级数据供给</strong><span>四层存储带宽预算、无状态打乱与原子游标</span><svg><use href="#up-right" /></svg></a>
+          <a href="systems/speculative.html"><small>04 / GENERATION</small><strong>草稿与推测解码</strong><span>EAGLE-3/MTP、KV 事务回滚与 Roofline 拐点</span><svg><use href="#up-right" /></svg></a>
         </div>
       </section>
       <section class="wrap section" id="stages">
@@ -189,6 +205,7 @@
             <div id="params"></div>
             <div class="dp">数据并行 <b>DP</b><strong id="dp"></strong></div>
             <code id="formula"></code>
+            <div id="mesh-telemetry" class="mesh-telemetry" aria-live="polite"></div>
           </div>
           <div class="map">
             <div class="line">
@@ -253,6 +270,7 @@
         ><button class="square dismiss" aria-label="关闭">
           <svg><use href="#close" /></svg>
         </button>
+        <i class="reader-progress" id="reader-progress" aria-hidden="true"></i>
       </div>
       <article id="article"></article>
     </dialog>

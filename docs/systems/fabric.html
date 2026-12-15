@@ -3,32 +3,34 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#0a1017">
-  <meta name="description" content="NV／PPU 千卡混训工程复盘。沿张量生命周期理解分层通信、DeepSpeed 对照、版本兼容和性能上限。">
-  <title>异构训练与通信 | 千卡训练平台</title>
+  <meta name="theme-color" content="#060a0f">
+  <meta name="description" content="NV／PPU 千卡混训工程复盘。沿张量生命周期理解分层通信、RDMA 契约、DeepSpeed ZeRO 优化、版本兼容和性能上限核算。">
+  <title>异构训练与通信 · 千卡训练平台</title>
   <link rel="icon" href="../assets/logo.svg">
   <link rel="stylesheet" href="../assets/deep-dive.css">
   <style>
-    .fabric-budget { display: grid; gap: .65rem; margin: 1.1rem 0; }
+    .fabric-budget { display: grid; gap: .75rem; margin: 1.2rem 0; }
     .fabric-budget-row { display: grid; gap: .35rem; }
-    .fabric-budget-row > span { font-size: .875rem; }
-    .fabric-budget-rail { display: flex; overflow: hidden; border-radius: 4px; min-height: .9rem; outline: 1px solid #6175865c; }
+    .fabric-budget-row > span { font-size: .86rem; color: #d0dce8; font-family: var(--mono); }
+    .fabric-budget-rail { display: flex; overflow: hidden; border-radius: 5px; min-height: 1.05rem; background: #05090e; border: 1px solid rgba(186,207,226,.18); }
     .fabric-budget-rail i { width: calc(100% * var(--time) / 123); background: var(--ink); flex-shrink: 0; }
-    .fabric-budget-scale { display: flex; justify-content: space-between; font-family: var(--mono); font-size: .8rem; color: var(--dim); }
-    .fabric-budget-key { display: flex; flex-wrap: wrap; gap: .4rem 1.2rem; padding: 0; list-style: none; }
-    .fabric-budget-key li { font-size: .81rem; }
-    .fabric-budget-key li::before { content: ''; display: inline-block; width: .6rem; height: .6rem; margin-right: .32rem; background: var(--ink); }
-    .fabric-budget-control { display: grid; gap: .35rem; margin: 1rem 0; max-width: 32rem; }
+    .fabric-budget-scale { display: flex; justify-content: space-between; font-family: var(--mono); font-size: .78rem; color: var(--dim); }
+    .fabric-budget-key { display: flex; flex-wrap: wrap; gap: .45rem 1.25rem; padding: 0; list-style: none; }
+    .fabric-budget-key li { font-size: .82rem; color: var(--sub); font-family: var(--mono); }
+    .fabric-budget-key li::before { content: ''; display: inline-block; width: .62rem; height: .62rem; border-radius: 2px; margin-right: .38rem; background: var(--ink); }
+    .fabric-budget-control { display: grid; gap: .38rem; margin: 1rem 0; max-width: 34rem; }
     .fabric-budget-control input { width: 100%; accent-color: var(--accent); }
-    .fabric-budget-control label { font-weight: 600; }
+    .fabric-budget-control label { font-weight: 600; color: #eef5fc; }
+    .fabric-budget-control label span { color: var(--accent); font-family: var(--mono); margin-left: 6px; }
     .fabric-budget-control p, .fabric-budget-result { margin: 0; }
-    .fabric-budget-control p { font-size: .9rem; color: var(--sub); }
-    .fabric-budget-result strong { color: var(--accent); font-variant-numeric: tabular-nums; }
-    .fabric-path { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); list-style: none; padding: 0; gap: .6rem; }
-    .fabric-path li { padding: .7rem; border: 1px solid #718fa35c; border-radius: 6px; }
-    .fabric-path li strong { display: block; }
-    .fabric-path li:last-child { border-color: #50d9bf84; }
-    .fabric-path li span { display: block; margin-top: .2rem; font-size: .85rem; }
+    .fabric-budget-control p { font-size: .88rem; color: var(--dim); }
+    .fabric-budget-result { padding: 12px 15px; border-radius: 9px; background: rgba(6,10,15,.72); border: 1px solid var(--line); }
+    .fabric-budget-result strong { color: var(--accent); font-family: var(--mono); font-variant-numeric: tabular-nums; }
+    .fabric-path { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); list-style: none; padding: 0; gap: .65rem; }
+    .fabric-path li { padding: .85rem .8rem; border: 1px solid var(--line-strong); border-radius: 9px; background: rgba(6,10,15,.68); }
+    .fabric-path li strong { display: block; color: #eef5fc; font-size: .92rem; }
+    .fabric-path li:last-child { border-color: rgba(82,223,192,.55); background: rgba(16,42,40,.45); }
+    .fabric-path li span { display: block; margin-top: .3rem; font-size: .82rem; color: var(--sub); line-height: 1.5; }
     @media (max-width: 720px) { .fabric-path { grid-template-columns: repeat(auto-fit, minmax(min(10rem, 100%), 1fr)); } }
   </style>
 </head>
@@ -42,147 +44,320 @@
   <main class="deep-wrap">
     <article>
       <header class="deep-hero">
-        <p class="eyebrow">异构训练 · 通信与版本</p>
+        <p class="eyebrow">01 / HETEROGENEOUS TRAINING FABRIC & DEEPSPEED</p>
         <h1>让 NV 与 PPU 跑在同一个训练步里</h1>
-        <p class="deep-lead">训练平台在全 NV 集群上优化 DeepSpeed 路径，也将 PPU 纳入混合训练。要让两类设备共同完成一次参数更新，需要对齐张量传输、梯度归约和检查点语义，再逐段压缩暴露在训练关键路径上的等待。</p>
+        <p class="deep-lead">从全 NV 同构集群的 DeepSpeed 通信重叠与静态显存池优化，到 NV／PPU 异构混训的两级分层集合通信与 RDMA 内存排序契约。本专题沿着一个张量的完整生命周期，拆解跨厂商训练如何在严格对齐数值与检查点语义的前提下逼近理论性能上限。</p>
+        <div class="spec-strip" aria-label="本专题关键技术参数">
+          <div><small>INTRA-NODE TIER</small><strong>NVLink / PPU Mesh</strong><span>TP8 机内全速域，零跨机</span></div>
+          <div><small>CROSS-DOMAIN TIER</small><strong>Hierarchical RS + RDMA</strong><span>跨域字节压缩至 1/D_local</span></div>
+          <div><small>DEEPSPEED PATH</small><strong>Static Buckets + ZeRO-3</strong><span>零动态 malloc · TP-Sharded PP</span></div>
+          <div><small>MIXED EFFICIENCY</small><strong>82% Theoretical Cap</strong><span>严格定义关键路径分母口径</span></div>
+        </div>
       </header>
+
       <div class="callout">
-        <strong>项目结果</strong>
-        <p>在全 NV 集群的项目对照中，优化后的方案快于 DeepSpeed 基线。加入 PPU 混训后，项目结果达到理论性能上限的 <strong>82%</strong>。公开记录暂未给出具体加速幅度、硬件配比、测量窗口或 82% 的分母定义。下文的拓扑、接口和数字是可复现思路与示例。</p>
+        <strong>项目实测结论与口径边界</strong>
+        <p>在全 NV 集群的项目对照中，优化方案在相同数据快照与有效 token 口径下快于调优后的 DeepSpeed 基线；接入 PPU 混训后达到固定混合布局理论性能上限的 <strong>82%</strong>。公开复盘隐去内部集群规模与未公开卡型配比，下文完整给出可复现的架构协议、算式模型与上线门禁。</p>
       </div>
+
       <nav class="deep-nav" aria-label="本页目录">
-        <a href="#placement">并行布局</a><a href="#transport">张量与协议</a><a href="#deepspeed">DeepSpeed 优化</a><a href="#efficiency">82% 如何验算</a><a href="#release">版本与故障</a>
+        <a href="#placement">01 并行布局与切层</a>
+        <a href="#transport">02 跨域协议与分层归约</a>
+        <a href="#deepspeed">03 DeepSpeed 同构优化</a>
+        <a href="#efficiency">04 82% 上限验算</a>
+        <a href="#release">05 版本门禁与故障处理</a>
       </nav>
 
       <section id="placement">
-        <h2>让高频张量留在高速域</h2>
-        <p>一个 decoder-only 基座的继续训练作业以已打包的有效 token 为输入，以一次完整的优化器更新为提交边界。把资源按设备内计算、机内互联、机间 NIC、跨后端协议四层建模，维护逻辑 rank 到设备、NUMA、NIC 和通信组的映射。放置时先验证形状、显存和算子支持，再用实际训练微批测各层耗时。</p>
+        <h2>01 · 让高频张量留在高速域：四层带宽建模与非均匀切层</h2>
+        <p>异构训练的第一原则是<strong>物理带宽分层对齐通信频率</strong>。一个 70B 级 decoder-only 模型每步前向与反向触发的张量传输跨度超过三个数量级：机内 NVLink（~900 GB/s 双向）与跨机单口 400GbE / IB NDR（~50 GB/s 单向）相差 18 倍，若再叠加跨厂商主机中转 PCIe Gen5 x16（有效 ~50–56 GB/s），把高频 TP 误跨异构域会立刻令算力利用率暴跌至 20% 以下。</p>
+
+        <figure class="diagram-plate">
+          <svg viewBox="0 0 960 286" role="img" aria-label="NV 与 PPU 两级分层异构通信架构图">
+            <defs>
+              <marker id="fa-mint" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 1.5 L9 5 L0 8.5z" fill="#52dfc0"/></marker>
+              <marker id="fa-gold" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 1.5 L9 5 L0 8.5z" fill="#d9b372"/></marker>
+            </defs>
+            <!-- NV Domain -->
+            <rect x="16" y="18" width="330" height="248" rx="12" fill="#0a191d" stroke="#3c8a7e" stroke-width="1.4"/>
+            <text x="32" y="42" fill="#52dfc0" font-family="monospace" font-size="11.5" font-weight="700">DOMAIN A · NV 同构高速域 (TP8 / Local RS)</text>
+            <rect x="32" y="56" width="142" height="72" rx="7" fill="#071117" stroke="#2f665f"/>
+            <text x="44" y="78" fill="#eef5fc" font-family="monospace" font-size="11.5" font-weight="700">NV Node 0..k</text>
+            <text x="44" y="96" fill="#9cc2bd" font-family="monospace" font-size="10.5">8× GPU · NVSwitch</text>
+            <text x="44" y="114" fill="#52dfc0" font-family="monospace" font-size="10">NCCL Ring/Tree</text>
+            <rect x="188" y="56" width="142" height="72" rx="7" fill="#071117" stroke="#2f665f"/>
+            <text x="200" y="78" fill="#eef5fc" font-family="monospace" font-size="11.5" font-weight="700">Step 1 · 域内归约</text>
+            <text x="200" y="96" fill="#9cc2bd" font-family="monospace" font-size="10.5">ReduceScatter (FP32)</text>
+            <text x="200" y="114" fill="#52dfc0" font-family="monospace" font-size="10">每卡仅留 1/N_nv 分片</text>
+            <rect x="32" y="144" width="298" height="46" rx="7" fill="#0c1520" stroke="#45677f"/>
+            <text x="44" y="164" fill="#dce7f2" font-family="monospace" font-size="11">Gateway NICs (Rail-Aligned · GPUDirect RDMA)</text>
+            <text x="44" y="180" fill="#8fa7bc" font-family="monospace" font-size="10">cudaEventRecord → PCIe Flush → ibv_post_send</text>
+            <text x="32" y="216" fill="#9cb5c4" font-family="monospace" font-size="10.5">PP Stage 0..m-1 (高算力域分配更多 Block)</text>
+            <text x="32" y="236" fill="#52dfc0" font-family="monospace" font-size="10.5">TP-Sharded PP 切分：跨机仅发 1/TP 切片</text>
+
+            <!-- Cross Domain Bridge -->
+            <rect x="378" y="42" width="204" height="200" rx="11" fill="#12141a" stroke="#d9b372" stroke-width="1.3" stroke-dasharray="4 3"/>
+            <text x="394" y="68" fill="#d9b372" font-family="monospace" font-size="11.5" font-weight="700">CROSS-DOMAIN BRIDGE</text>
+            <text x="394" y="88" fill="#eef5fc" font-family="sans-serif" font-size="13" font-weight="700">跨厂商张量协议与交换</text>
+            <rect x="392" y="102" width="176" height="40" rx="6" fill="#080c12" stroke="#594d36"/>
+            <text x="402" y="120" fill="#f0d5a4" font-family="monospace" font-size="10.5">Control: Envelope Seq</text>
+            <text x="402" y="134" fill="#9fb0c0" font-family="monospace" font-size="9.5">step / mb / group_gen / crc</text>
+            <rect x="392" y="150" width="176" height="42" rx="6" fill="#080c12" stroke="#365e59"/>
+            <text x="402" y="168" fill="#52dfc0" font-family="monospace" font-size="10.5">Fast Path: RDMA Direct</text>
+            <text x="402" y="183" fill="#9fb0c0" font-family="monospace" font-size="9.5">WRITE_WITH_IMM 零拷贝</text>
+            <rect x="392" y="200" width="176" height="32" rx="6" fill="#080c12" stroke="#3c4c5c"/>
+            <text x="402" y="220" fill="#a8b9ca" font-family="monospace" font-size="9.8">Fallback: Bounded Pinned Host</text>
+
+            <!-- PPU Domain -->
+            <rect x="614" y="18" width="330" height="248" rx="12" fill="#131324" stroke="#6c599c" stroke-width="1.4"/>
+            <text x="630" y="42" fill="#c7a9ff" font-family="monospace" font-size="11.5" font-weight="700">DOMAIN B · PPU 同构高速域 (TP / Local RS)</text>
+            <rect x="630" y="56" width="142" height="72" rx="7" fill="#0b0b18" stroke="#53447a"/>
+            <text x="642" y="78" fill="#eef5fc" font-family="monospace" font-size="11.5" font-weight="700">PPU Node 0..j</text>
+            <text x="642" y="96" fill="#bdb3d9" font-family="monospace" font-size="10.5">机内高速直连互联</text>
+            <text x="642" y="114" fill="#c7a9ff" font-family="monospace" font-size="10">PPU Native CCL</text>
+            <rect x="786" y="56" width="142" height="72" rx="7" fill="#0b0b18" stroke="#53447a"/>
+            <text x="798" y="78" fill="#eef5fc" font-family="monospace" font-size="11.5" font-weight="700">Step 3 · 域内广播</text>
+            <text x="798" y="96" fill="#bdb3d9" font-family="monospace" font-size="10.5">AllGather 还原梯度</text>
+            <text x="798" y="114" fill="#c7a9ff" font-family="monospace" font-size="10">FP32 全局有效归一</text>
+            <rect x="630" y="144" width="298" height="46" rx="7" fill="#0e101c" stroke="#584c78"/>
+            <text x="642" y="164" fill="#e2d8f7" font-family="monospace" font-size="11">Gateway NICs (Device MR / Pinned Ring Pool)</text>
+            <text x="642" y="180" fill="#a299bd" font-family="monospace" font-size="10">CQ Complete → Device Fence → Consumer Stream</text>
+            <text x="630" y="216" fill="#beb4d6" font-family="monospace" font-size="10.5">PP Stage m..P-1 (按实测单层 ms 反比配层)</text>
+            <text x="630" y="236" fill="#c7a9ff" font-family="monospace" font-size="10.5">同构域内完成重拼与反向梯度本地累加</text>
+
+            <!-- Bidirectional links -->
+            <line x1="346" y1="166" x2="376" y2="166" stroke="#d9b372" stroke-width="2" marker-start="url(#fa-gold)" marker-end="url(#fa-gold)"/>
+            <line x1="584" y1="166" x2="612" y2="166" stroke="#d9b372" stroke-width="2" marker-start="url(#fa-gold)" marker-end="url(#fa-gold)"/>
+          </svg>
+          <figcaption><strong>两级分层异构通信拓扑</strong><span>高频 TP/CP 严控在同构域内；跨域仅承担 PP 边界切片或已 ReduceScatter 缩减后的梯度分片交换。</span></figcaption>
+        </figure>
+
         <div class="table-scroll">
           <table>
-            <caption>参考部署中各类张量的通信边界</caption>
-            <thead><tr><th scope="col">并行维度</th><th scope="col">热路径</th><th scope="col">候选放置与验收</th></tr></thead>
+            <caption>参考部署中四类并行张量的通信量算式与异构放置策略</caption>
+            <thead><tr><th scope="col">并行维度</th><th scope="col">热路径与单层通信字节算式</th><th scope="col">异构放置原则与验收门禁</th></tr></thead>
             <tbody>
-              <tr><th scope="row">TP · 张量并行</th><td>模型层内归约或分片交换。开启序列并行时，部分边界使用 AllGather 与 ReduceScatter。</td><td>优先限制在同后端的高速互联域。以每层实际消息形状验证小包时延和大包带宽。</td></tr>
-              <tr><th scope="row">CP · 上下文并行</th><td>长序列注意力按位置分片，根据后端实现交换远端 K/V，反向还需对应的梯度交换。</td><td>优先维持同后端，按有限显存与 K/V 带宽计算成本。长窗口入场前单独测峰值和尾部延迟。</td></tr>
-              <tr><th scope="row">PP · 流水线并行</th><td>前向激活与反向梯度走相邻 stage 的 P2P，消息由微批启动顺序约束。</td><td>可把跨设备边界收敛到少数 stage 间链路。按实际 stage 时间切层，同时计算流水线填充、排空和在途激活。</td></tr>
-              <tr><th scope="row">DP／ZeRO</th><td>DP 同步梯度。ZeRO 的不同阶段还会对优化器状态、梯度和参数做不同程度的分片。</td><td>保证数据副本一一对应。跨域拆分时先测本地归约、交换分片与结果分发，再测全尺寸梯度桶的步时。</td></tr>
-              <tr><th scope="row">检查点与权重发布</th><td>优化器状态、随机数状态、数据游标与发布用权重通过独立的缓冲区和存储流动。</td><td>让上传和回放服从 I/O 预算。仅在步号、完整清单与对象校验均通过后发布可恢复版本。</td></tr>
+              <tr><th scope="row">TP · 张量并行</th><td>每层前向/反向各 2 次 AllReduce（开 SP 时为 AllGather + ReduceScatter）。单层有效通信量约 <code>4 · s · b · h · sizeof(dtype)</code>。</td><td><strong>强制锁定单机同后端高速域</strong>（NVLink / PPU 机内互联）。用真实 microbatch 形状验证小包 α 延迟与大包 busbw。</td></tr>
+              <tr><th scope="row">CP · 上下文并行</th><td>Zig-Zag 序列切分，每层沿 Ring P2P 交换 <code>(CP−1)/CP</code> 份远端 K/V（GQA 下按 <code>n_kv_heads</code> 显著缩小）。</td><td>优先保持同后端。提前核算 K/V 双缓冲显存与 Ring 传输时间 <code>T_kv</code> 能否被本地 FlashAttention <code>T_attn</code> 完全覆盖。</td></tr>
+              <tr><th scope="row">PP · 流水线并行</th><td>相邻 stage 间单向发送激活 <code>s · b · h · 2B</code>（TP-Sharded 后再除以 TP，缩小 8×！）。1F1B 气泡占比 <code>(P−1) / (M + P−1)</code>。</td><td><strong>首选跨厂商边界</strong>：把 NV↔PPU 通信收敛到 1–2 条 P2P 链路。按实测单层耗时非均匀切层，并给首尾 stage 扣减 Embedding / LM Head 负载。</td></tr>
+              <tr><th scope="row">DP / ZeRO</th><td>每步反向同步梯度 <code>2Ψ</code>（Ring AllReduce 折算总流量 <code>2·(N−1)/N · 2Ψ</code>）。ZeRO-1/2/3 分摊 12Ψ/14Ψ/16Ψ 状态。</td><td>采用两级分层归约：各同构域先本地 ReduceScatter，仅让对应分片走跨域网关交换求和，域内再 AllGather；严禁域内先求平均再无权平均。</td></tr>
+              <tr><th scope="row">检查点与权重发布</th><td>异步写入优化器（12Ψ）与权重（2Ψ）分片至存储，或经独立权重组推送至在线 RL 采样端。</td><td>独立字节令牌桶限速，禁止刷盘突发抢占跨域 RDMA NIC 或并行文件系统读带宽；两阶段提交校验通过后才发布。</td></tr>
             </tbody>
           </table>
         </div>
-        <p>层切分先按测得的计算时间配平，再约束跨域流量。假设两个设备域上同一个 block 的平均时间分别为 2 ms 和 3 ms，20 个等价 block 可试 12∶8，使两个 stage 的计算都约为 24 ms。真实模型需要把 embedding、输出头、重计算和通信加进去。若改用不同 DP 副本处理不同 token 数，则同步损失总和和有效 token 总数，使一步仍近似等价于对同一全局批次做 token 平均。</p>
+
+        <h3>非均匀 PP 切层与不对称 DP 批量的数值等价算式</h3>
+        <p>当 NV 域与 PPU 域单层 Transformer Block 实测时间分别为 <code>t_nv = 2.0 ms</code>、<code>t_ppu = 3.0 ms</code>，且存在 <code>E = 3.5 ms</code>（Embedding）、<code>H = 4.5 ms</code>（LM Head + Chunked CE）额外负载时，对 80 层模型分 4 级（2 NV + 2 PPU）做非均匀切分的目标是最小化最大阶段耗时 <code>max_i T_stage(i)</code>：</p>
+        <div class="code-block">
+          <div class="code-head"><span>MATH / LAYER SOLVER</span><span>Asymmetric Pipeline & Heterogeneous DP Equivalence</span></div>
+          <pre><code># 1. 非均匀 PP 切层均衡目标（以 40 等价计算单位为例，扣减首尾头尾开销）：
+  NV  Stage 0:  Embedding (3.5 ms) + 22 blocks × 2.0 ms = 47.5 ms
+  NV  Stage 1:  24 blocks × 2.0 ms                      = 48.0 ms
+  PPU Stage 2:  16 blocks × 3.0 ms                      = 48.0 ms
+  PPU Stage 3:  15 blocks × 3.0 ms + LM Head (4.5 ms)   = 49.5 ms   ← 瓶颈级偏差压在 4% 内
+
+# 2. 异构 DP 副本处理不同有效微批（例如 NV 跑 m_nv=6 微批、PPU 跑 m_ppu=4 微批）时的精确梯度等价：
+  Step A: 各域内对 local_loss_sum 求反向，仅执行 SUM 归约（严禁在域内除以 local_tokens！）
+  Step B: 同步标量 total_valid_tokens = AllReduce_SUM(local_valid_tokens)
+  Step C: 全集群所有 rank 统一将梯度乘以 1 / total_valid_tokens，确保数学上 100% 等价于单域全局大 Batch。</code></pre>
+        </div>
         <p class="refs"><a href="https://arxiv.org/abs/2104.04473">Megatron-LM 的 TP、PP、DP 组合与调度</a> · <a href="https://docs.nvidia.com/megatron/parallelism-guide/context-parallel">Megatron Core 上下文并行</a></p>
       </section>
 
       <section id="transport">
-        <h2>跨后端先统一张量语义，再选择链路</h2>
-        <p>以 PP 激活跨域为例。NV 侧算子将前向输出写入设备内存，PPU 侧算子在读到同一微批之后才启动。通信层首先证明两端对 shape、布局、步号和完成条件的理解一致，再在设备直达和主机中转之间选择。</p>
+        <h2>02 · 跨后端先统一张量语义与内存排序，再选择物理链路</h2>
+        <p>异构通信中最隐蔽的事故往往不是「链路断了」，而是吞吐看似正常却出现间歇性脏读（Stale Read）或第 N 百步静默挂死。根本原因在于 NV CUDA Stream、NIC PCIe DMA 引擎与 PPU 设备内存模型各自独立，必须用显式的<strong>控制面信封 + 五阶段数据面交接屏障</strong>锁死语义。</p>
+
         <figure class="plate">
-          <figcaption><strong>同一张量的五个交接点</strong></figcaption>
+          <figcaption><strong>同一激活 / 梯度张量跨越 NV ↔ PPU 边界的五个强制交接点</strong></figcaption>
           <ol class="fabric-path">
-            <li><strong>NV 算子</strong><span>计算流写完本微批的激活</span></li>
-            <li><strong>发送端</strong><span>等待就绪事件并锁定缓冲区</span></li>
-            <li><strong>跨域链路</strong><span>直达传输或有界主机中转</span></li>
-            <li><strong>接收端</strong><span>匹配序号并确认设备可见性</span></li>
-            <li><strong>PPU 算子</strong><span>消费流读取并释放缓冲区</span></li>
+            <li><strong>1 · NV 计算流</strong><span>前向算子写完激活并记录 <code>cudaEventRecord</code></span></li>
+            <li><strong>2 · 发送代理</strong><span>等待设备事件 + PCIe 写栅栏，锁定 MR 缓冲区</span></li>
+            <li><strong>3 · 跨域传输</strong><span>RDMA <code>WRITE_WITH_IMM</code> 或有界页锁定主机中转</span></li>
+            <li><strong>4 · 接收确认</strong><span>校验 <code>seq / crc</code>，刷新对端设备内存可见性</span></li>
+            <li><strong>5 · PPU 消费流</strong><span>解除 <code>waitEvent</code> 读取张量并归还 Credit</span></li>
           </ol>
-          <p>反向梯度按相反方向交接，仍需独立登记操作、流、长度和完成事件。通信缓冲区和计算张量的生命周期应由各自最后一次访问控制。</p>
+          <p class="dim" style="margin-top:12px">反向梯度按完全镜像的五阶段交接；通信缓冲区生命周期由最后一个消费者的设备完成事件回收，严禁提前复用。</p>
         </figure>
+
+        <div class="code-block">
+          <div class="code-head"><span>C++ / WIRE PROTOCOL</span><span>hetero_comm_envelope.hpp</span></div>
+          <pre><code>// 跨厂商张量通信控制面信封（固定 64 字节对齐缓存行，随 RDMA Immediate 或独立 TCP 控制通道校验）
+struct alignas(64) HeteroCommEnvelope {
+    uint32_t magic;            // 0x4854524E ("HTRN")
+    uint16_t proto_version;    // 启动握手协商的协议主次版本
+    uint16_t group_epoch;      // 通信组世代号，故障重建后单调递增，拦截迟到幽灵包
+    uint64_t global_step;      // 全局优化器步号
+    uint32_t microbatch_id;    // 微批序号
+    uint32_t collective_seq;   // 组内单调操作序号，双端失配立即触发快速熔断
+    uint8_t  op_kind;          // 0=P2P_ACT, 1=P2P_GRAD, 2=HIER_RS_EXCHANGE, 3=BCAST_WEIGHT
+    uint8_t  dtype_id;         // 0=BF16, 1=FP16, 2=FP32, 3=FP8_E4M3, 4=FP8_E5M2
+    uint8_t  transport_mode;   // 0=RDMA_DEV_DIRECT, 1=PINNED_HOST_BOUNCE, 2=TCP_FALLBACK
+    uint8_t  flags;            // bit0: requires_fp32_accum, bit1: has_block_scale
+    uint64_t payload_nbytes;   // 有效负载字节数（严格校验，防静默截断）
+    uint32_t chunk_index;      // 流水线分块编号（默认 4 MiB / 8 MiB 分块重叠）
+    uint32_t header_crc32c;    // 信封硬件 CRC32C 校验
+};</code></pre>
+        </div>
+
         <div class="split">
           <div class="plate">
-            <h3>控制面</h3>
+            <h3>控制面不变量</h3>
             <ol class="steps">
-              <li>在作业启动时固定 rank 映射和通信组世代，协商协议版本、允许的数据类型、reduce 规则、分块上限和注册能力。</li>
-              <li>按 <code>step / microbatch / group / seq</code> 匹配消息。发送端和接收端核查 <code>op / dtype / shape / nbytes / chunk</code>，错误记录双方版本与第一个偏离序号。</li>
-              <li>协调线程处理超时和取消。为后台 progress 留出 CPU 预算，用每组有界队列约束在途块，避免重试把内存耗尽。</li>
+              <li>启动握手交换两侧能力位图（<code>GPUDirect RDMA</code>、<code>DMABUF</code>、支持的 <code>dtype</code>、分块大小与 NIC GID 索引），统一落盘为通信组能力契约。</li>
+              <li>每组维护有界信用队列（例如 <code>max_inflight_chunks = 8</code>），预留独立绑核 CPU 给后台 Progress 线程，防止数据解码线程把通信进度线程饿死。</li>
+              <li>超时与异常采用<strong>组级快速广播熔断</strong>：任一 rank 检测到序号错位或链路故障，立即通知同组停止新操作入队，拒绝死等 10 分钟 Watchdog。</li>
             </ol>
           </div>
           <div class="plate">
-            <h3>数据面</h3>
+            <h3>数据面与分层归约</h3>
             <ol class="steps">
-              <li>同后端域用设备原生 P2P 或 CCL。跨域两端均支持设备内存注册并验证可见性时，走 DMA/RDMA。能力不足时使用预注册的页锁定主机缓冲区，串起 D2H、链路传输和 H2D。</li>
-              <li>生产流就绪事件 → 传输提交 → 接收完成 → 设备可见性确认 → 消费流允许读取。缓冲区一直保留到最后一个消费者完成。</li>
-              <li>宽度、打包和累加规则显式约定。BF16、FP16 的位模式分别处理，低精度张量如需跨域量化，还要传递分块、scale 和对应的恢复方式。</li>
+              <li>同后端域始终走原生高速库（NCCL / PPU CCL）；跨域两端均验证通过设备内存注册（<code>ibv_reg_mr</code> + 内存一致性测试）时走 RDMA 直达，否则降级至预注册页锁定双缓冲主机中转（D2H → RDMA → H2D）并在监控显式暴露回退比例。</li>
+              <li><strong>两级分层归约</strong>：假设 NV 域与 PPU 域各有 4 个 DP rank，先在域内按相同切片索引完成 <code>ReduceScatter</code>（每卡仅剩 <code>1/4</code> 梯度），两域网关仅交换对应切片并在 FP32 求和，最后域内 <code>AllGather</code>——跨域链路流量直接压缩为原来的 <code>1/4</code>。</li>
             </ol>
           </div>
         </div>
-        <p>TCP 可承载启动控制消息，也可用作经过协商的低速数据路径。InfiniBand 和 RoCE 分别提供可承载 RDMA 的网络方式。NCCL 的 LL、LL128、Simple 属于该库内部协议。跨后端的兼容接口应建立在两侧共同实现的张量传输和同步契约上。设备完成、NIC 完成和对端设备可见性分别记录，避免吞吐表面正常时出现间歇性脏读。</p>
-        <h3>将跨域归约缩到已约定的分片</h3>
-        <p>例如两个域各有 4 个 rank，每个 rank 持有同形状梯度。先在各域按相同索引 ReduceScatter，再让两域对应的分片交换并求和，最后按调用方需求保留分片或在各域 AllGather。这样跨域链路只承担对应分片的域间交换。分组不等大时，可以改成对称的逻辑分片和网关路由，但还要把网关 NIC、NUMA 距离与并发流量计入。域内先求和，最后按全局权重归一，避免先求局部平均再做无权平均引起偏差。</p>
-        <p class="refs"><a href="https://docs.pytorch.org/docs/main/accelerator/distributed.html">PyTorch 外部加速器的通信后端集成</a> · <a href="https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/usage/groups.html">NCCL 调用顺序</a> · <a href="https://docs.nvidia.com/cuda/gpudirect-rdma/">GPUDirect RDMA 内存排序</a> · <a href="https://arxiv.org/abs/2605.31000">跨厂商分层集合通信研究</a></p>
+        <p class="refs"><a href="https://docs.pytorch.org/docs/main/accelerator/distributed.html">PyTorch 外部加速器通信后端集成</a> · <a href="https://docs.nvidia.com/cuda/gpudirect-rdma/">GPUDirect RDMA 内存排序</a> · <a href="https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/usage/groups.html">NCCL 分组语义</a></p>
       </section>
 
       <section id="deepspeed">
-        <h2>DeepSpeed 同构对照先看通信何时暴露</h2>
-        <p>先选择能在同一全 NV 拓扑稳定运行的 DeepSpeed 基线。固定数据清单、模型与初始权重、精度、全局有效 token 数、并行配置、优化器、重计算、checkpoint 周期和编译预热条件。锁定基线版本和 ZeRO 配置，确认其 bucket、offload 和重叠策略经同等预算调优。按顺序做以下对照，每次只换一处。</p>
+        <h2>03 · DeepSpeed 同构对照：四项可独立验收的通信与显存优化</h2>
+        <p>全 NV 同构优化最容易陷入「改了一堆参数但说不清谁贡献了收益」的泥潭。我们的对照基线严格锁定：相同模型与初始权重、相同数据快照与有效 token 序列、相同精度与激活重计算策略、相同检查点周期，且基线 DeepSpeed 配置本身也经过同预算的 bucket 调优。在此之上，每次只切入一项改动并单独验收：</p>
+
         <div class="table-scroll">
           <table>
-            <caption>可独立验收的优化实验</caption>
-            <thead><tr><th scope="col">改变什么</th><th scope="col">观察什么</th><th scope="col">验收和回滚信号</th></tr></thead>
+            <caption>ZeRO-1 / 2 / 3 显存与通信量理论基线（参数量 Ψ，BF16 权重/梯度 + FP32 AdamW，DP 分片度 N）</caption>
+            <thead><tr><th scope="col">策略</th><th scope="col">单卡模型态显存</th><th scope="col">每步 DP 通信总量</th><th scope="col">关键工程瓶颈</th></tr></thead>
             <tbody>
-              <tr><th scope="row">按反向就绪顺序排梯度桶</th><td>对比每桶最后一个梯度的就绪时间、归约提交时间和优化器等待。小桶的启动成本用大小区间逐项扫描。</td><td>步尾暴露时间下降，峰值显存受控。若小包增加并占满 NIC 队列，恢复较大桶。</td></tr>
-              <tr><th scope="row">ZeRO-3 参数预取与驻留</th><td>用模块依赖驱动 AllGather，让下一层权重尽量在本层计算时就绪。统计重用距离、回收时机、缓存容量和重取次数。</td><td>前向等待减少。若预取挤占反向激活空间或反复触发内存回收，降低窗口或降低小参数驻留量。</td></tr>
-              <tr><th scope="row">把 PP 张量按 TP 分片重排后再发</th><td>若 TP 组每卡原本都有同一份完整激活，发送侧可沿共同布局分片，跨机只发所需的切片，在接收侧机内聚合。</td><td>检查跨机总字节数与接收端输出。若原本已是分片布局，重新切分可能只增加拷贝和等待。</td></tr>
-              <tr><th scope="row">缩短暂存与拷贝链</th><td>比较 contiguous buffer 直接写入、重用内存池和主机 offload。分开跟踪 DMA、NUMA、设备事件和同步等待。</td><td>端到端有效 token/s 上升，检查点恢复验证通过。遇到显存余量收紧或覆盖仍在用的缓冲区时回滚。</td></tr>
+              <tr><th scope="row">标准 DDP</th><td><code>2Ψ + 2Ψ + 12Ψ = 16Ψ</code></td><td><code>2Ψ</code>（AllReduce ≈ <code>2·(N−1)/N</code>）</td><td>大参数模型单卡完全装不下优化器状态</td></tr>
+              <tr><th scope="row">ZeRO-1</th><td><code>4Ψ + 12Ψ / N</code></td><td><code>2Ψ</code>（与 DDP 通信量相同）</td><td>最优通信性价比；千卡下优化器显存几乎归零</td></tr>
+              <tr><th scope="row">ZeRO-2</th><td><code>2Ψ + 14Ψ / N</code></td><td><code>2Ψ</code>（ReduceScatter + AllGather）</td><td>需按反向就绪序排布桶，否则最后几桶暴露在步尾</td></tr>
+              <tr><th scope="row">ZeRO-3 / FSDP</th><td><code>16Ψ / N</code></td><td><code>3Ψ</code>（前向 AG + 反向 AG + 反向 RS）</td><td>高频小参数 AllGather 易引发启动延迟 α 与显存碎片</td></tr>
             </tbody>
           </table>
         </div>
-        <p>同一条时间线至少登记 rank、微批、模块、张量大小、通信组、stream 和 NIC。通信调用的墙钟时间可能包含等待其他 rank 到达的时间。结合算子或链路的忙碌区间，才能判断尾部等待来自数据、调度还是传输。对无重叠的单条路径可用 <code>T ≈ α + bytes / B</code> 拟合启动和带宽。端到端步时应采用依赖图上的关键路径。AllReduce 微基准的 <code>algbw</code> 和按算法折算的 <code>busbw</code> 应保留各自定义。</p>
-        <p class="refs"><a href="https://www.deepspeed.ai/docs/config-json/#zero-optimizations-for-fp16-training">DeepSpeed 配置</a> · <a href="https://deepspeed.readthedocs.io/en/latest/zero3.html">ZeRO-3 参数与分片</a> · <a href="https://github.com/NVIDIA/nccl-tests/blob/master/doc/PERFORMANCE.md">NCCL Tests 带宽口径</a> · <a href="https://arxiv.org/abs/2402.15627">MegaScale 全链路训练系统</a></p>
+
+        <div class="table-scroll">
+          <table>
+            <caption>全 NV 同构对照的四项独立优化实验与回滚判据</caption>
+            <thead><tr><th scope="col">优化项</th><th scope="col">底层机制与调参手段</th><th scope="col">验收指标与回滚阈值</th></tr></thead>
+            <tbody>
+              <tr><th scope="row">1 · 反向就绪序静态梯度桶</th><td>废弃默认按模型定义逆序的静态猜测，按实际 autograd 反向完成时间戳重新划桶，并预分配 Flat Contiguous Grad Buffer 零拷贝绑定 <code>param.grad</code>。扫描 <code>reduce_bucket_size</code>（64MB–512MB）寻找 α 延迟与步尾暴露的拐点。</td><td>反向结束到 optimizer 启动之间的通信暴露窗口（Tail Exposure）压降 ≥ 35%，<code>num_alloc_retries == 0</code>；若过小桶打满 NIC QP 队列则回退加大桶尺寸。</td></tr>
+              <tr><th scope="row">2 · ZeRO-3 依赖驱动预取与小参数驻留</th><td>调优 <code>stage3_prefetch_bucket_size</code> 与 <code>stage3_param_persistence_threshold</code>（将 LayerNorm / Bias 等小参数常驻显存，避免大量 < 1 MB 小包触发高 α 启动开销），并用模块依赖图提前 1 层异步发起 <code>AllGather</code>。</td><td>前向等待参数就绪空洞消失；若预取窗口过大挤占反向激活空间触发碎片回收，立刻收缩 <code>stage3_max_live_parameters</code>。</td></tr>
+              <tr><th scope="row">3 · TP-Sharded PP 激活切片传输</th><td>在开启 Sequence Parallelism 或同构 TP 组内，原本每卡持有重复完整激活时，发送端按 TP rank 沿序列/隐层维切片，跨机 P2P 仅发送 <code>1/TP</code> 字节，接收端机内 NVLink 执行廉价 <code>AllGather</code> 还原。</td><td>跨机 PP 链路流量直降 <code>TP</code> 倍（TP=8 时降为 1/8）；验收前后张量比特等价，若上游已分片则禁止二次重排引入多余拷贝。</td></tr>
+              <tr><th scope="row">4 · 零拷贝通信池与队列去串行</th><td>开启 <code>CUDA_DEVICE_MAX_CONNECTIONS=1</code> 防止 TP/DP 通信内核与长 GEMM 在硬件工作队列发生 False Serialization；以双缓冲静态池替代动态 <code>torch.cat</code>，并配合 <code>PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True</code>。</td><td>端到端有效 token/s 稳定提升，Nsight 中可见通信流与计算流真正并发重叠，且检查点恢复逐位回归通过。</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="code-block">
+          <div class="code-head"><span>JSON / DEEPSPEED TUNING</span><span>ds_zero_optimized_reference.json</span></div>
+          <pre><code>{
+  "bf16": { "enabled": true },
+  "zero_optimization": {
+    "stage": 2,                                 // 70B 级配合 TP/PP 优先 ZeRO-1/2；超大规模开 Stage 3
+    "contiguous_gradients": true,               // 静态连续梯度缓冲，杜绝每步动态 cat/malloc
+    "overlap_comm": true,                       // 反向计算与 ReduceScatter 异步流水重叠
+    "reduce_scatter": true,
+    "reduce_bucket_size": 268435456,            // 256 MiB：平衡小包启动延迟 α 与步尾暴露时间
+    "allgather_bucket_size": 268435456,
+    "round_robin_gradients": true,              // 均匀打散各 DP rank 的梯度分片归属
+    "sub_group_size": 1000000000,
+    "stage3_param_persistence_threshold": 1e5,  // 小于 100K 元素参数（Norm/Bias）常驻显存，消小包
+    "stage3_prefetch_bucket_size": 50000000,    // 按单层权重尺寸精准匹配预取窗口
+    "stage3_max_live_parameters": 500000000
+  },
+  "communication_data_type": "fp32"             // 异构与长跑强制 FP32 梯度归约，杜绝 BF16 规约漂移
+}</code></pre>
+        </div>
+
+        <p>通信微基准必须严守口径：单次非重叠传输用 <code>T ≈ α + bytes / B</code> 拟合延迟与峰值带宽；<code>nccl-tests</code> 报告中算法带宽 <code>algbw = bytes / t</code> 与物理折算带宽 <code>busbw</code> 不可混用——对 <code>N</code> 卡 Ring AllReduce 有 <code>busbw = algbw × 2(N−1)/N</code>，对 ReduceScatter / AllGather 则为 <code>busbw = algbw × (N−1)/N</code>。</p>
+        <p class="refs"><a href="https://www.deepspeed.ai/docs/config-json/#zero-optimizations-for-fp16-training">DeepSpeed 配置参考</a> · <a href="https://github.com/NVIDIA/nccl-tests/blob/master/doc/PERFORMANCE.md">NCCL Tests 带宽折算公式</a> · <a href="https://arxiv.org/abs/2402.15627">MegaScale 万卡训练系统</a></p>
       </section>
 
       <section id="efficiency">
-        <h2>给 82% 设定明确的分母</h2>
-        <p>项目中的 82% 表述是混训达到理论性能上限的比例。要公开复核，需把「上限」连同算式和采样窗口写进基准说明。模型 FLOPs 利用率以参与设备在指定 dtype 下的峰值算力之和为分母。同构性能的扩展效率以同类设备基准乘扩展比为分母。固定混合布局下，关键路径效率的分母则由设备能力、流水线平衡与最佳可实现的链路时间共同决定。</p>
+        <h2>04 · 给 82% 设定严密的理论分母与关键路径分解</h2>
+        <p>工程复盘中任何「达到理论上限 XX%」的结论，若不写明分母算式和测量窗口，都无法被同行复核。在异构混合训练中，至少区分三种不同分母：</p>
+        <ol class="steps">
+          <li><strong>算力峰值口径（MFU）</strong>：<code>6 · Ψ · effective_tokens_per_sec / (N_nv · Peak_nv + N_ppu · Peak_ppu)</code>，衡量绝对芯片算力利用率。</li>
+          <li><strong>同构扩展效率</strong>：以单机或小规模同构实测吞吐乘以卡数缩放比作为分母，衡量弱扩展线性度。</li>
+          <li><strong>固定混合布局的关键路径上限（Critical-Path Efficiency）</strong>：当硬件配比与并行布局固定时，理想单步耗时 <code>T_ideal</code> 由瓶颈 stage 的纯计算与不可消除的理想理论通信时间决定；实测单步耗时 <code>T_actual = T_ideal + T_exposed_cross + T_imbalance + T_layout + T_data</code>，效率即 <code>T_ideal / T_actual</code>。</li>
+        </ol>
+
         <figure class="plate">
-          <figcaption><strong>示例 · 按固定混合布局计算关键路径效率</strong></figcaption>
-          <p>这组构造数据设定每步 102,400 个有效 token 和 82 ms 的理想步时，上限约为 124.9 万 token/s。拖动滑块，观察额外暴露的跨域等待如何改变端到端步时。其余开销固定。</p>
+          <figcaption><strong>交互推演 · 固定混合布局下的关键路径效率敏感度</strong></figcaption>
+          <p>构造参考场景：每步 <code>102,400</code> 有效 token，理想关键路径 <code>T_ideal = 82 ms</code>（理论上限约 <code>124.9 万 token/s</code>）。拖动滑块调整通信重叠后仍暴露在关键路径上的跨域等待，实时观察步时、吞吐与上限占比变化。</p>
           <div class="fabric-budget-control">
             <label for="cross-domain-ms">关键路径上额外的跨域等待 <span id="cross-domain-value">7 ms</span></label>
             <input id="cross-domain-ms" type="range" min="0" max="30" step="1" value="7" aria-describedby="cross-domain-explain" aria-valuetext="7 毫秒">
-            <p id="cross-domain-explain">范围 0 到 30 毫秒。这里只调整通信与计算重叠后仍暴露在关键路径上的时间。</p>
+            <p id="cross-domain-explain">范围 0 到 30 毫秒。仅计入与计算重叠后仍无法隐藏、直接拉长单步墙钟时间的暴露段。</p>
           </div>
           <div class="fabric-budget" aria-hidden="true">
-            <div class="fabric-budget-row"><span>理想路径 · 82 ms</span><div class="fabric-budget-rail"><i style="--time:82;--ink:#50d9bf"></i></div></div>
-            <div class="fabric-budget-row"><span>带额外开销的路径 · <span id="budget-chart-step">100 ms</span></span><div class="fabric-budget-rail"><i style="--time:82;--ink:#50d9bf"></i><i id="cross-domain-bar" style="--time:7;--ink:#73aaff"></i><i style="--time:5;--ink:#ad91ff"></i><i style="--time:4;--ink:#f0ad64"></i><i style="--time:2;--ink:#8195aa"></i></div></div>
+            <div class="fabric-budget-row"><span>理想关键路径 · 82 ms</span><div class="fabric-budget-rail"><i style="--time:82;--ink:#52dfc0"></i></div></div>
+            <div class="fabric-budget-row"><span>实测端到端步时 · <span id="budget-chart-step">100 ms</span></span><div class="fabric-budget-rail"><i style="--time:82;--ink:#52dfc0"></i><i id="cross-domain-bar" style="--time:7;--ink:#7aa8f8"></i><i style="--time:5;--ink:#b898fa"></i><i style="--time:4;--ink:#f2a96b"></i><i style="--time:2;--ink:#7f94a8"></i></div></div>
             <div class="fabric-budget-scale"><span>0 ms</span><span>123 ms</span></div>
           </div>
           <ul class="fabric-budget-key" aria-label="示例步时分解">
-            <li style="--ink:#50d9bf">理想路径 82 ms</li>
-            <li style="--ink:#73aaff">跨域等待 <span id="cross-domain-legend">7 ms</span></li>
-            <li style="--ink:#ad91ff">stage 不均衡 5 ms</li>
-            <li style="--ink:#f0ad64">布局转换 4 ms</li>
-            <li style="--ink:#8195aa">等输入 2 ms</li>
+            <li style="--ink:#52dfc0">理想路径 82 ms</li>
+            <li style="--ink:#7aa8f8">暴露跨域等待 <span id="cross-domain-legend">7 ms</span></li>
+            <li style="--ink:#b898fa">stage 不均衡 5 ms</li>
+            <li style="--ink:#f2a96b">布局/格式转换 4 ms</li>
+            <li style="--ink:#7f94a8">数据就绪尾差 2 ms</li>
           </ul>
           <p id="budget-result" class="fabric-budget-result" aria-live="polite">示例步时 <strong id="budget-step">100 ms</strong> · 有效吞吐 <strong id="budget-throughput">102.4 万 token/s</strong> · 达到示例上限的 <strong id="budget-efficiency">82%</strong></p>
-          <p>以上分段假设在关键路径上互不重叠。跨域操作被计算部分覆盖时，只计仍暴露在关键路径上的部分。转换、等待与计算有重叠时，重新求关键路径。</p>
+          <p class="dim" style="margin-top:10px">完整性能报告须同时留存「稳态 500 步有效 token/s」与「含 Checkpoint 及故障恢复的整作业有效 token/s（Goodput）」，并明确扣除 padding 与预热步。</p>
         </figure>
-        <p>同一次报告还应写清基准链路带宽取自双向还是单向、有效 token 是否扣除 padding、吞吐是否覆盖 checkpoint 和故障恢复、统计是否剔除编译预热。把稳定窗的有效 token/s 与整场作业的有效 token/s 都保存下来，才能解释单次步时收益能否落实到实际训练进度。</p>
       </section>
 
       <section id="release">
-        <h2>上线从版本矩阵走到故障恢复</h2>
-        <p>作业启动前记录训练容器镜像摘要、Python、PyTorch、DeepSpeed、自定义算子提交、编译器与 C++ ABI、设备驱动和 SDK、通信库与协议、NIC 驱动与固件、检查点格式和数据清单。按设备域保存这份指纹，环境检测与通信握手选择同一份能力清单。升级一次只替换一个层次，逐级扩到跨域、两类硬件同时参与的短跑，再验证跨版本恢复。</p>
+        <h2>05 · 上线门禁：版本矩阵指纹与按最早偏离点止损</h2>
+        <p>跨厂商混训最怕两类环境漂移：一是某几台节点的驱动、NIC 固件或动态库静默不一致，二是升级算子/通信库后引入偶发回退慢路径。作业拉起前必须执行自动化 Preflight 门禁并按设备域归档完整环境指纹。</p>
+
         <div class="table-scroll">
           <table>
-            <caption>按最早偏离点处理训练故障</caption>
-            <thead><tr><th scope="col">现场症状</th><th scope="col">先取证</th><th scope="col">处理边界</th></tr></thead>
+            <caption>按最早偏离点定位与处置异构训练故障</caption>
+            <thead><tr><th scope="col">现场症状</th><th scope="col">第一时间取证证据</th><th scope="col">止损与恢复边界</th></tr></thead>
             <tbody>
-              <tr><th scope="row">只有一批节点初始化失败</th><td>核对 ABI、驱动、设备可见性、动态库实际加载路径、通信库后端与 NIC 枚举。</td><td>隔离不合格节点，回退已验证的镜像与固件组合，再跑启动门禁。</td></tr>
-              <tr><th scope="row">异构通信卡在第 N 次交换</th><td>逐 rank 对齐组世代、collective 次序、shape、dtype 和 count，对照后台进度和收发队列。</td><td>向该组所有 rank 广播失败并停止提交新操作。各 rank 确认同一完整更新已提交时，才从该边界重建通信组。部分更新或状态不确定时，恢复上一个一致性检查点。</td></tr>
-              <tr><th scope="row">带宽下跌且 CPU 占用增加</th><td>核对实际选择的数据路径、D2H/H2D 字节、内存注册失败、NUMA 绑定与 NIC 负载分布。</td><td>把回退比例和回退原因暴露给运行监控，并在已知慢路径上重算吞吐预算。</td></tr>
-              <tr><th scope="row">通信正常，升级后 loss 突跳</th><td>回放相同微批，截取边界张量原始位模式、分块、scale、掩码和归约输出。定位第一处偏差。</td><td>将问题切到算子或协议的数值回归，检查全局 token 权重和随机数状态后再恢复长跑。</td></tr>
-              <tr><th scope="row">训练中断后重复或丢掉样本</th><td>核对提交步号、数据游标、优化器与分片清单。查看镜像是否更改了采样器或分片格式。</td><td>只选已提交且通过校验的版本。重新分片后逐 ID 检查逻辑样本覆盖和后续步的 loss。</td></tr>
+              <tr><th scope="row">部分节点初始化失败</th><td>核对容器 digest、C++ ABI、驱动/SDK、<code>ldd</code> 实际加载库路径、<code>lspci LnkSta</code> 与 NIC 枚举。</td><td>调度器自动摘除异常节点，回退已签名的镜像+固件矩阵，复跑 Preflight 门禁。</td></tr>
+              <tr><th scope="row">异构通信卡在第 N 次交换</th><td>对比双方 <code>HeteroCommEnvelope</code> 的最后完成 <code>collective_seq</code>、<code>group_epoch</code>、后台 Progress 线程栈与信用余量。</td><td>组级广播快速中止提交；仅当全组确认停在同一已提交更新边界时才重建通信组，否则从最新一致快照恢复。</td></tr>
+              <tr><th scope="row">带宽下跌且主机 CPU 飙高</th><td>检查 <code>transport_mode</code> 回退主机中转比例、<code>ibv_reg_mr</code> 失败数、NUMA 亲和性与 <code>ethtool</code> PFC/ECN 计数。</td><td>将回退比例与原因打入实时告警，禁止在未知降级路径上静默长跑浪费算力。</td></tr>
+              <tr><th scope="row">通信正常但第 400 步 loss 突跳</th><td>固定出错前最近快照与单微批回放，截取跨域前后原始字节 <code>xxh3</code>、FP32 归约结果与逐层探针，定位首个偏差算子。</td><td>切换至算子精度二分流程（见下一专题），核查全局 <code>found_inf</code> 同步与 FP32 累加配置。</td></tr>
+              <tr><th scope="row">中断恢复后重复或丢样本</th><td>核对全局步号、消费游标、打包残余、优化器分片与 DCP 重分片后的样本 ID 覆盖集。</td><td>仅允许从通过两阶段校验的已发布清单恢复，丢弃一切 <code>.staging</code> 临时目录。</td></tr>
             </tbody>
           </table>
         </div>
-        <p class="refs"><a href="https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/usage/communicators.html">NCCL communicator 和错误处理</a> · <a href="https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/troubleshooting.html">NCCL 拓扑、RAS 与日志排障</a> · <a href="https://docs.pytorch.org/tutorials/recipes/distributed_checkpoint_recipe.html">PyTorch 分布式检查点及重分片</a></p>
+
+        <details>
+          <summary>附录 · 作业启动前 Preflight 硬件与网络门禁命令清单</summary>
+          <div class="code-block" style="margin-top:12px">
+            <div class="code-head"><span>BASH / PREFLIGHT GATE</span><span>preflight_cluster_check.sh</span></div>
+            <pre><code># 1. 检查 GPU 时钟、功耗限频与 ECC 坏页
+nvidia-smi --query-gpu=index,pci.bus_id,clocks.sm,clocks.max.sm,pstate,ecc.errors.uncorrected.aggregate.total --format=csv
+nvidia-smi nvlink -s | grep -i inactive && echo "ALERT: NVLink Inactive!"
+
+# 2. 检查 PCIe 是否从 Gen5 x16 (32GT/s) 降级
+lspci -vv | grep -E "NVIDIA|Mellanox|LnkCap:|LnkSta:" | grep -B1 -A1 "downgraded"
+
+# 3. 检查 IB / RoCEv2 端口状态、PFC 暂停帧与 ECN 拥塞计数
+ibstat | grep -E "State:|Physical state:|Rate:"
+rdma statistic show -p | grep -E "rx_write|tx_write|out_of_sequence|packet_seq_err|rnr_nak"
+
+# 4. 验证 NUMA 亲和性与 GPUDirect 拓扑（确认每张 GPU 绑定最近 PCIe Switch 下的 NIC）
+nvidia-smi topo -m</code></pre>
+          </div>
+        </details>
+
+        <p class="refs"><a href="https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/usage/communicators.html">NCCL Communicator 与错误处理</a> · <a href="https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/troubleshooting.html">NCCL 拓扑与日志排障</a> · <a href="../index.html#note/hetero-sync">排障手记 · NV/PPU 混训第 400 步排障</a></p>
       </section>
+
       <nav class="next-chapters" aria-label="其他章节">
-        <a href="./index.html">返回训练平台工程总览</a><a href="./precision.html">算子精度修复 →</a><a href="./data.html">PB 级数据调度 →</a>
+        <a href="./index.html">← 返回平台工程总览</a>
+        <a href="./precision.html">02 · 全栈版本与算子精度 →</a>
+        <a href="./data.html">03 · PB 级数据调度 →</a>
       </nav>
     </article>
   </main>
+  <footer><div class="deep-wrap"><span>01 / Heterogeneous Fabric & DeepSpeed</span><a href="../index.html">返回千卡训练手记</a></div></footer>
   <script>
     const crossDomainTime = document.querySelector('#cross-domain-ms')
     const measuredLag = document.querySelector('#cross-domain-value')

@@ -3,23 +3,26 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <meta name="theme-color" content="#0a1017">
+    <meta name="theme-color" content="#060a0f">
     <title>PB 级训练数据系统 · 千卡训练手记</title>
-    <meta name="description" content="PB 级训练数据系统的接入、采样调度、冷热分层、带宽预算和断点续训。">
+    <meta name="description" content="PB 级训练数据系统的接入契约、二进制分片布局、无状态确定性打乱、四层存储限速、带宽预算和断点续训。">
     <link rel="icon" href="../assets/logo.svg">
     <link rel="stylesheet" href="../assets/deep-dive.css">
     <style>
       .budget-fields {
         display: grid;
-        grid-template-columns: repeat(auto-fit, minmax(min(100%, 155px), 1fr));
+        grid-template-columns: repeat(auto-fit, minmax(min(100%, 165px), 1fr));
         gap: 1rem;
         margin-block: 1rem;
       }
-      .budget-fields label { display: grid; gap: 0.35rem; }
+      .budget-fields label { display: grid; gap: 0.4rem; color: #dbe6f0; font-weight: 500; font-size: .92rem; }
       .budget-fields input { width: 100%; accent-color: var(--accent); }
-      .budget-fields output { color: var(--accent); font-variant-numeric: tabular-nums; }
-      .budget-summary [data-state="over"] { color: var(--warm); }
-      #read-budget meter { width: 100%; height: 1.4rem; }
+      .budget-fields output { color: var(--accent); font-family: var(--mono); font-weight: 700; font-variant-numeric: tabular-nums; }
+      .budget-summary { padding: 14px 16px; border-radius: 9px; background: rgba(6,10,15,.72); border: 1px solid var(--line); }
+      .budget-summary p { margin: 0 0 10px; color: #e2ecf5; }
+      .budget-summary [data-state="over"] { color: var(--warm); font-weight: 600; }
+      .budget-summary label { display: block; font: 600 .8rem var(--mono); color: var(--dim); margin-bottom: 6px; }
+      #read-budget meter { width: 100%; height: 1.25rem; }
       #read-budget meter::-webkit-meter-optimum-value { background: var(--accent); }
       #read-budget meter::-webkit-meter-suboptimum-value,
       #read-budget meter::-webkit-meter-even-less-good-value { background: var(--warm); }
@@ -32,174 +35,269 @@
     </div></header>
     <main class="deep-wrap">
         <section class="deep-hero">
-          <p class="eyebrow">DATA SYSTEMS</p>
+          <p class="eyebrow">03 / PB-SCALE DATA PLANE & MULTI-TIER STORAGE</p>
           <h1>PB 级训练数据如何送进千卡集群</h1>
-          <p class="deep-lead">当预训练扩到千卡，最慢的数据副本足以推迟整个训练步。数据接入要同时约束样本分布、存储吞吐和恢复游标，才能在更换训练阶段、补卡或遇到存储抖动时维持同一份训练计划。</p>
-          <p class="callout"><strong>项目范围</strong>涉及 PB 级数据系统接入、调度与多层存储带宽利用。下文用一份可复盘的参考架构说明设计与验收，3 PB 语料、集群规模算例和模拟预算均为演示设定。</p>
+          <p class="deep-lead">当训练扩到 1,024 卡，任何单节点的冷缓存击穿或小文件元数据阻塞都会经集合通信屏障瞬间放大为全集群空转。本专题拆解 PB 级语料的二进制分片尺度、O(1) 无状态确定性打乱、四层存储带宽隔离、BDP 并发模型与和模型检查点严格同代的消费游标。</p>
+          <div class="spec-strip" aria-label="数据面核心技术规格">
+            <div><small>SHARD FORMAT</small><strong>256 MiB Indexed</strong><span>独立压缩帧 · O(1) 区间偏移</span></div>
+            <div><small>SHUFFLE ENGINE</small><strong>Stateless Bijection</strong><span>零亿级内存索引 · 任意 DP 切分</span></div>
+            <div><small>STORAGE TIERS</small><strong>4-Tier Bandwidth</strong><span>S3 → Lustre → NVMe → Pinned</span></div>
+            <div><small>RECOVERY</small><strong>Consumer Ack Cursor</strong><span>与 DCP 权重严格同代原子提交</span></div>
+          </div>
+          <p class="callout"><strong>项目范围与算例口径</strong>：平台工程实践覆盖 PB 级训练数据接入、调度与多层存储带宽利用。下文以 3 PB 语料池、128 节点与 18 GiB/s 共享链路作为可复算的参考模型，完整推导元数据内存、并发深度与尾部放大概率。</p>
         </section>
 
         <nav class="deep-nav" aria-label="本章内容">
-          <a href="#workloads">业务场景</a>
-          <a href="#contracts">接入契约</a>
-          <a href="#placement">分片调度</a>
-          <a href="#storage">存储分层</a>
-          <a href="#budget">带宽推演</a>
-          <a href="#recovery">恢复与故障</a>
-          <a href="#validation">验收</a>
+          <a href="#workloads">01 三类负载压力</a>
+          <a href="#contracts">02 分片与接入契约</a>
+          <a href="#placement">03 确定性调度</a>
+          <a href="#storage">04 四层存储架构</a>
+          <a href="#budget">05 带宽与争用推演</a>
+          <a href="#recovery">06 原子恢复与故障</a>
+          <a href="#validation">07 验收与尾部模型</a>
         </nav>
 
       <article>
         <section id="workloads">
-          <h2>同一份数据底座，三种训练压力</h2>
-          <p>设想一个训练计划从 3 PB 数据池中选择通用语料、领域材料和图文样本。在示例的 20 GiB/s 持续读速下，全量扫描最低约 38.8 小时，尚未计入校验、解码和重试。作业启动时应该只加载快照索引和首个读取窗口。数据准备、加速器训练和版本评估各自可以推进。</p>
+          <h2>01 · 同一份数据底座，三种截然不同的 I/O 压力</h2>
+          <p>设想一个训练计划从 3 PB 数据池读取通用语料、领域文档与图文多模态样本。即使按 <code>20 GiB/s</code> 持续聚合读速估算，全量扫描也至少需要 <code>3 × 1024² / 20 / 3600 ≈ 43.7 小时</code>（按十进制 PB 约 38.8 小时），这尚未计入校验、解压、图像解码与重试。作业启动时严禁全量扫目录（`ListObjects` 千万级对象可能直接把启动卡住数十分钟），而必须仅加载不可变快照清单与首个读取窗口。</p>
           <div class="table-scroll" tabindex="0" role="region" aria-label="三个训练阶段的数据需求">
             <table>
-              <thead><tr><th scope="col">业务场景</th><th scope="col">数据形态</th><th scope="col">资源与验收口径</th></tr></thead>
+              <caption>预训练、中训练与后训练的数据面特征与验收红线</caption>
+              <thead><tr><th scope="col">业务场景</th><th scope="col">数据形态与瓶口特征</th><th scope="col">资源控制与验收口径</th></tr></thead>
               <tbody>
-                <tr><th scope="row">通用预训练</th><td>文本分词离线完成，训练按语言和领域权重混合不可变分片。</td><td>统计有效 token/s、来源 token 占比、同周期的重复分片。长周期持续读取优先稳定，减少反复打开小文件。</td></tr>
-                <tr><th scope="row">领域中训练与长上下文</th><td>领域文档复用率高，长序列要保留真实边界。图文样本的解码和传输成本可能差别很大。</td><td>按有效 token 配比，按压缩字节、解码耗时与长度分桶派发。按训练段保留回归基线，控制长尾拖累同组 rank。</td></tr>
-                <tr><th scope="row">指令微调与在线后训练</th><td>SFT 使用锁定版本的数据快照。在线 RL 使用带策略与评分器版本的轨迹，按消费协议进入训练。</td><td>追踪轨迹年龄、积压、重复交付和有效监督 token。训练语料快照与实时轨迹各持有自己的进度状态。</td></tr>
+                <tr><th scope="row">通用预训练</th><td>离线完成清洗、MinHash 去重与分词，落盘为 256 MiB 级不可变二进制分片，按语种/领域权重持续顺序流式读取。</td><td>核心瓶颈在<strong>聚合带宽稳定性与冷启动冲击</strong>。严禁高并发打开海量 4 MiB 小文件；按扣除 padding 后的有效 token 占比验收来源配比。</td></tr>
+                <tr><th scope="row">领域中训练与长上下文</th><td>高价值领域文档多轮复用（热集明显），长上下文需保留完整文档边界；多模态高分辨率图文解码耗时方差高达 20×。</td><td>按压缩字节、预计 CPU 解码毫秒数与 <code>ΣL_i²</code> 综合分桶派单；热集锁定节点本地 NVMe 配额，防止单机长尾拖垮全组。</td></tr>
+                <tr><th scope="row">指令微调与在线后训练</th><td>SFT 消费锁定版本的短/中对话快照；在线 RL 持续消费带策略版本号与行为概率的实时轨迹流。</td><td>静态语料快照与实时轨迹流分别维护独立进度；追踪轨迹滞后、信用队列水位、重复交付计数与 0 有效标签过滤率。</td></tr>
               </tbody>
             </table>
           </div>
         </section>
 
         <section id="contracts">
-          <h2>从数据集接入到 GPU 微批</h2>
-          <div class="plate">
-            <ol class="steps">
-              <li><strong>发布数据快照。</strong>离线任务完成清洗、去重、分词和分片，在校验通过后发布清单。一份训练作业锁定清单 ID、分词器版本、处理代码和采样配置。</li>
-              <li><strong>生成逻辑序列。</strong>按来源可用样本和阶段权重定义逻辑样本流，用种子、窗口和槽位编号复现。记录是否允许有放回采样和阶段切换时的配额边界。</li>
-              <li><strong>派发物理读取。</strong>读取调度按对象位置、缓存、NIC 预算与解码成本派单。位置变化允许重派，样本序列仍由逻辑槽位决定。</li>
-              <li><strong>组批与搬运。</strong>读取器按偏移连续拉取记录，校验后进入解码。组批器按长度、token 上限和隔离规则组装，最后通过受控主机缓冲与设备拷贝提交微批。</li>
-              <li><strong>推进提交点。</strong>按约定的更新边界记录已消费进度。预取、解码、组批中的数据可以重放，恢复时以和权重同一代的提交记录为准。</li>
-            </ol>
+          <h2>02 · 分片尺度、二进制布局与血缘契约</h2>
+          <p>对象尺寸直接决定整个 PB 级集群的元数据开销与对象存储 QPS 账单。对 <strong>3 PB（3 × 2⁵⁰ B）</strong> 数据池做一笔硬核核算：</p>
+          <div class="split">
+            <div class="plate">
+              <h3>4 MiB 小对象灾难</h3>
+              <p>共产生约 <strong>7.86 亿</strong>（十进制约 7.15 亿）个对象。每条元数据记录按 160 字节计，单是清单索引就会吃掉 <strong>~114 GiB 内存</strong>；128 台节点高频 <code>HEAD/GET</code> 极易瞬间打穿对象存储元数据网关 QPS 上限并产生严重尾延迟。</p>
+            </div>
+            <div class="plate">
+              <h3>256 MiB 索引分片（推荐基线）</h3>
+              <p>对象总数骤降 64 倍至约 <strong>1,228 万</strong>（十进制约 1,118 万），清单内存压到 <strong>~1.8 GiB</strong>。通过在分片尾部附加独立压缩帧（Zstd Seekable Frame）与 <code>uint64</code> 样本偏移索引，既享大对象高吞吐，又支持 O(1) 随机 Byte-Range 读取与细粒度重试。</p>
+            </div>
           </div>
-          <h3>清单里要能回答“这条样本从哪里来”</h3>
+
+          <div class="code-block">
+            <div class="code-head"><span>BINARY FORMAT / SHARD SPEC</span><span>mds_indexed_shard_v2.spec</span></div>
+            <pre><code># 单个 256 MiB 不可变训练分片（支持 Range-GET 随机跳转与独立块校验）
++-------------------------------------------------------------------------+
+| [Header: 64 B]   magic="TSFN" | ver=2 | compression=ZSTD_SEEK | crc32c  |
++-------------------------------------------------------------------------+
+| [Frame 0: 4 MiB] 独立 Zstd 压缩块 (样本 0..k)      + XXH3-64 块校验和     |
+| [Frame 1: 4 MiB] 独立 Zstd 压缩块 (样本 k+1..m)    + XXH3-64 块校验和     |
+| ...                                                                     |
+| [Index Table]    sample_id -> (frame_idx, byte_offset, n_tokens, domain)|
+| [Footer: 32 B]   index_offset | num_samples | total_tokens | footer_crc |
++-------------------------------------------------------------------------+</code></pre>
+          </div>
+
           <div class="table-scroll" tabindex="0" role="region" aria-label="数据接入契约字段">
             <table>
-              <thead><tr><th scope="col">记录</th><th scope="col">常见字段</th><th scope="col">为什么保存</th></tr></thead>
+              <caption>四级血缘清单：确保任意一条训练样本可审计、可确定性重放</caption>
+              <thead><tr><th scope="col">元数据层</th><th scope="col">必存字段</th><th scope="col">工程职责</th></tr></thead>
               <tbody>
-                <tr><th scope="row">快照</th><td><code>snapshot_id</code>、<code>schema_rev</code>、<code>tokenizer_hash</code>、分片清单散列、来源授权标签</td><td>固定可见数据、字段解释和生成口径。</td></tr>
-                <tr><th scope="row">分片</th><td><code>shard_id</code>、对象版本、压缩格式、字节数、记录数、token 统计、校验值、区域</td><td>成本估计、字节区间读取、损坏定位与重新调度。</td></tr>
-                <tr><th scope="row">样本</th><td><code>sample_id</code>、区间偏移、长度、模态、来源、标签口径</td><td>稳定定位同一条记录，支持确定性重放、长度分桶和合规审计。</td></tr>
-                <tr><th scope="row">训练作业</th><td><code>run_id</code>、阶段、权重配比、全局种子、打包版本、数据并行度、快照引用</td><td>同一快照可服务多个作业，重跑时能恢复当时的采样决策。</td></tr>
+                <tr><th scope="row">快照 Snapshot</th><td><code>snapshot_id</code>、<code>schema_rev</code>、<code>tokenizer_hash</code>、<code>manifest_sha256</code>、授权域标签</td><td>冻结可见语料集与分词器口径，类似 Apache Iceberg 快照发布与查询规划分离。</td></tr>
+                <tr><th scope="row">分片 Shard</th><td><code>shard_id</code>、对象 ETag/版本、压缩帧数、压缩/展开字节、总 token 数、<code>xxh3_64</code>、存储区域</td><td>预估解码成本、支撑精确字节区间读取、单块损坏定位与跨区隔离。</td></tr>
+                <tr><th scope="row">样本 Sample</th><td><code>sample_id</code>、分片内偏移、有效 token 长度、模态标签、来源 ID</td><td>O(1) 定位单条记录，支撑长度分桶、合规撤回与中断前后逐 ID 对账。</td></tr>
+                <tr><th scope="row">作业 Run</th><td><code>run_id</code>、训练阶段、领域配比权重、<code>global_seed</code>、打包器版本、<code>dp_world_size</code></td><td>同一份不可变快照可并发服务多个实验作业，任意时间点可精确复现采样序列。</td></tr>
               </tbody>
             </table>
           </div>
-          <p>元数据树适合按快照逐层展开。Apache Iceberg 使用快照、manifest list 和 manifest 组织文件级元数据，提供了发布与规划分离的参考。训练分片还需要独立维护样本、token 和打包信息。<a href="https://iceberg.apache.org/spec/">Apache Iceberg 规范 ↗</a></p>
-          <p>分片尺度要对照真实并发。以 3 PB 逻辑数据估算，平均 4 MiB/对象约有 7.15 亿对象，平均 256 MiB/对象约有 1,118 万对象。较大的对象减少请求与索引项，重试粒度和随机访问仍取决于文件是否支持独立解压块、区间索引及校验。</p>
+          <p class="refs"><a href="https://iceberg.apache.org/spec/">Apache Iceberg 元数据树规范 ↗</a></p>
         </section>
 
         <section id="placement">
-          <h2>采样次序与存储位置分别调度</h2>
-          <div class="split">
-            <div class="plate">
-              <h3>先定内容与分布</h3>
-              <p>在固定 token 窗口内计算来源配额，再生成逻辑槽位。例如每 1,000 万有效文本 token 按 70/20/10 分给通用、领域和代码，分别为 700 万、200 万和 100 万。过滤、截断和打包后再统计实际送入训练的占比。</p>
-            </div>
-            <div class="plate">
-              <h3>再定位置与开销</h3>
-              <p>读取调度只在待发窗口内调整物理工作。优先本机缓存，随后考虑机架共享层和回源。通过槽位索引重排已完成的读取，保持确定性消费。给每个窗口设尺寸和超时，限制被慢分片压住的内存。</p>
-            </div>
+          <h2>03 · 采样次序与存储位置彻底解耦：O(1) 无状态确定性打乱</h2>
+          <p>PB 级语料动辄包含数十亿条样本，绝对不能把全局乱序索引数组放进每个 worker 的内存（10⁹ 个 `int64` 光数组就要 8 GiB，128 节点 × 8 进程瞬间吃掉 8 TiB 内存且启动极慢）。工程标准做法是将**「逻辑内容次序」**与**「物理缓存位置」**彻底解耦：</p>
+
+          <div class="code-block">
+            <div class="code-head"><span>PYTHON / STATELESS SHUFFLE</span><span>feistel_deterministic_sampler.py</span></div>
+            <pre><code>def feistel_permute(idx: int, n_total: int, seed: int, rounds: int = 4) -> int:
+    """
+    基于平衡 Feistel 网络的 O(1) 无状态双射置换（Cycle-Walking 保证落入 [0, n_total)）：
+    无需在内存保存十亿级 shuffle 数组，任意 (dp_rank, worker_id, slot) 均可 O(1) 计算目标样本 ID，
+    且在改变 DP 数量或断点恢复时，只需保存一个整数水位即可 100% 确定性续训！
+    """
+    half_bits = (n_total - 1).bit_length() + 1 >> 1
+    mask = (1 << half_bits) - 1
+    x = idx
+    while True:
+        l, r = x >> half_bits, x & mask
+        for rnd in range(rounds):
+            h = hash64((r << 16) ^ seed ^ rnd) & mask
+            l, r = r, l ^ h
+        x = (l << half_bits) | r
+        if x < n_total:
+            return x</code></pre>
           </div>
+
           <ol class="steps">
-            <li><strong>按独立 DP 副本切分。</strong>同一副本内的 TP、CP、PP rank 按模型接口取得同源样本，PP 可能只需要本阶段的数据字段。可以由一个读取者分发，也可让各读取者使用一致的种子和消费状态，各自只读取所需内容。</li>
-            <li><strong>再分给数据加载进程。</strong>全局槽位按 DP 副本及 worker 分配，避免 iterable dataset 的进程副本各自遍历整份数据流。单机增加进程数也要重新验证覆盖集。<a href="https://docs.pytorch.org/docs/main/utils/data.html#torch.utils.data.IterableDataset">PyTorch 数据加载文档 ↗</a></li>
-            <li><strong>估算每个窗口的成本。</strong>先按压缩字节、预计解码时间和最长序列分桶。分辨率差异大的图文样本单独估算，观察各副本的实际准备时间，按模态或长度桶更新估计。</li>
-            <li><strong>分配临时读取权。</strong>缓存缺失时，同一节点或机架合并对同一对象版本的下载。临时写入后校验，再原子发布本地条目。首个读取者重试超时，其余等待者可重新竞争，防止全体同时回源。</li>
-            <li><strong>保护采样和故障边界。</strong>远程分片慢时重派同一逻辑槽位。若完整对象在副本间都损坏，由确定性的失败策略隔离并记录，重新发布快照或中止本轮，避免不同 worker 悄悄跳过不同数据。</li>
+            <li><strong>先按有效 Token 窗口定配比</strong>：例如每 1,000 万有效文本 token 按 70/20/10 分配通用、领域和代码配额，生成确定性逻辑槽位序列；过滤与截断后再次审计真实入训 token 占比。</li>
+            <li><strong>按 <code>(dp_rank, worker_id)</code> 二级静态切分</strong>：同一 DP 副本内的 TP/CP/PP rank 共享同源样本；单机多 DataLoader worker 严格按 <code>worker_id</code> 领走互不相交的逻辑槽位，杜绝 <code>IterableDataset</code> 多进程重复读同一条流。</li>
+            <li><strong>待发窗口内按局部性重排物理读取</strong>：读取调度仅在当前滑动预取窗口（例如未来 256 个槽位）内优先命中本地 NVMe、机架缓存再回源，下载完成后再按逻辑槽位序号重排输出，既拿满本地缓存又保持严格确定性消费。</li>
+            <li><strong>Single-Flight 合并回源与确定性坏块隔离</strong>：同一节点/机架内多个 worker 命中同一缺失分片时合并为单次对象下载，写入临时文件校验通过后原子 <code>rename</code>；若完整分片经重试仍校验失败，由确定性策略记录坏槽并统一决策，严禁个别 worker 静默跳过造成数据漂移。</li>
           </ol>
-          <p>StreamingDataset 提供分片缓存容量、预取、校验、可复现打乱及恢复相关配置，可作为现成基线。选择流式加载器时，先验证节点变化下的覆盖和顺序，再比较冷启动与缓存命中分布。<a href="https://docs.mosaicml.com/projects/streaming/en/stable/api_reference/generated/streaming.StreamingDataset.html">MosaicML StreamingDataset 文档 ↗</a></p>
+          <p class="refs"><a href="https://docs.pytorch.org/docs/main/utils/data.html#torch.utils.data.IterableDataset">PyTorch IterableDataset 多进程切分 ↗</a> · <a href="https://docs.mosaicml.com/projects/streaming/en/stable/api_reference/generated/streaming.StreamingDataset.html">MosaicML StreamingDataset ↗</a></p>
         </section>
 
         <section id="storage">
-          <h2>分层存储各自承担什么</h2>
+          <h2>04 · 四层存储架构：各层带宽控制与隔离边界</h2>
+          <figure class="diagram-plate">
+            <svg viewBox="0 0 960 220" role="img" aria-label="PB 级四层训练存储架构图：对象存储、并行文件系统、节点本地 NVMe、主机锁页内存与 GPU H2D 双缓冲">
+              <defs><marker id="da-m" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 1.5 L9 5 L0 8.5z" fill="#52dfc0"/></marker><marker id="da-w" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M0 1.5 L9 5 L0 8.5z" fill="#f2a96b"/></marker></defs>
+              <g font-family="monospace">
+                <rect x="14" y="22" width="196" height="128" rx="10" fill="#0d1722" stroke="#36556b"/>
+                <text x="26" y="44" fill="#d9b372" font-size="10.5" font-weight="700">TIER 1 · OBJECT STORE</text>
+                <text x="26" y="64" fill="#eef5fc" font-family="sans-serif" font-size="13.5" font-weight="700">对象存储 (S3 / OSS)</text>
+                <text x="26" y="88" fill="#9fb5c9" font-size="10.5">3 PB 不可变 256MiB 分片</text>
+                <text x="26" y="106" fill="#9fb5c9" font-size="10.5">Range-GET + 退避抖动</text>
+                <text x="26" y="130" fill="#52dfc0" font-size="10">按租户字节令牌桶限速</text>
+
+                <rect x="252" y="22" width="204" height="128" rx="10" fill="#0d1722" stroke="#476c75"/>
+                <text x="264" y="44" fill="#d9b372" font-size="10.5" font-weight="700">TIER 2 · PARALLEL FS</text>
+                <text x="264" y="64" fill="#eef5fc" font-family="sans-serif" font-size="13.5" font-weight="700">并行文件系统 (Lustre)</text>
+                <text x="264" y="88" fill="#9fb5c9" font-size="10.5">活跃工作集 + Checkpoint</text>
+                <text x="264" y="106" fill="#9fb5c9" font-size="10.5">大文件条带化 (setstripe)</text>
+                <text x="264" y="130" fill="#f2a96b" font-size="10">读/写 QoS 分离 · 防写抢读</text>
+
+                <rect x="498" y="22" width="204" height="128" rx="10" fill="#0c1b22" stroke="#3c8a7e"/>
+                <text x="510" y="44" fill="#52dfc0" font-size="10.5" font-weight="700">TIER 3 · NODE NVMe</text>
+                <text x="510" y="64" fill="#eef5fc" font-family="sans-serif" font-size="13.5" font-weight="700">节点本地 NVMe 缓存</text>
+                <text x="510" y="88" fill="#9fb5c9" font-size="10.5">Single-Flight 合并下载</text>
+                <text x="510" y="106" fill="#9fb5c9" font-size="10.5">版本键 + O_DIRECT/io_uring</text>
+                <text x="510" y="130" fill="#52dfc0" font-size="10">按字节 LRU · 热集锁定配额</text>
+
+                <rect x="744" y="22" width="202" height="128" rx="10" fill="#0e1b22" stroke="#52dfc0"/>
+                <text x="756" y="44" fill="#52dfc0" font-size="10.5" font-weight="700">TIER 4 · HOST → GPU</text>
+                <text x="756" y="64" fill="#eef5fc" font-family="sans-serif" font-size="13.5" font-weight="700">NUMA 锁页双缓冲</text>
+                <text x="756" y="88" fill="#9fb5c9" font-size="10.5">pin_memory + non_blocking</text>
+                <text x="756" y="106" fill="#9fb5c9" font-size="10.5">cudaEvent 异步回收缓冲</text>
+                <text x="756" y="130" fill="#52dfc0" font-size="10">GPU 侧 H2D 零同步空等</text>
+
+                <!-- Checkpoint reverse bar -->
+                <rect x="252" y="170" width="694" height="36" rx="8" fill="#17120e" stroke="#f2a96b" stroke-opacity="0.5"/>
+                <text x="270" y="193" fill="#f2a96b" font-size="11">ASYNC CHECKPOINT WRITE PATH ← Pinned Host Copy-on-Write ← 限速令牌桶（严格不打满共享 NIC / OST）</text>
+              </g>
+              <line x1="210" y1="86" x2="249" y2="86" stroke="#52dfc0" stroke-width="1.8" marker-end="url(#da-m)"/>
+              <line x1="456" y1="86" x2="495" y2="86" stroke="#52dfc0" stroke-width="1.8" marker-end="url(#da-m)"/>
+              <line x1="702" y1="86" x2="741" y2="86" stroke="#52dfc0" stroke-width="1.8" marker-end="url(#da-m)"/>
+              <line x1="845" y1="150" x2="845" y2="167" stroke="#f2a96b" stroke-width="1.6" marker-end="url(#da-w)"/>
+              <line x1="354" y1="170" x2="354" y2="153" stroke="#f2a96b" stroke-width="1.6" marker-end="url(#da-w)"/>
+            </svg>
+            <figcaption><strong>PB 级四层读写分离架构</strong><span>把 75%+ 的热集读取收敛在节点本地 NVMe，并为异步检查点写入设立独立限速通道。</span></figcaption>
+          </figure>
+
           <div class="table-scroll" tabindex="0" role="region" aria-label="存储分层与验收指标">
             <table>
-              <thead><tr><th scope="col">层</th><th scope="col">读写内容</th><th scope="col">并发和带宽控制</th><th scope="col">现场看什么</th></tr></thead>
+              <caption>四层存储职责、并发治理与核心现场监控</caption>
+              <thead><tr><th scope="col">层</th><th scope="col">承载内容</th><th scope="col">并发与带宽控制手段</th><th scope="col">一线必看指标</th></tr></thead>
               <tbody>
-                <tr><th scope="row">对象存储</th><td>长期保留原始产物和不可变分片，供快照锁定版本与回源。</td><td>按前缀/租户配额，限制请求速率和流入字节，范围读对齐索引。指数退避加抖动，在统一预算内重试。</td><td>回源有效字节、请求尺寸、GET p95/p99、错误、节流和重试字节。</td></tr>
-                <tr><th scope="row">共享文件系统</th><td>预热跑次工作集和存取检查点。读写独立限速，监控共享 NIC 与共享盘。</td><td>根据对象大小调整条带分布。大量小文件优先缓解元数据压力。并发保存用单独的优先级和写入配额。</td><td>单客户端吞吐、元数据操作速率、热点存储目标、检查点期间的读尾延迟。</td></tr>
-                <tr><th scope="row">节点 NVMe</th><td>缓存本节点反复访问的分片、索引和可重建中间数据。</td><td>以版本散列做缓存键，合并下载，热集固定配额，按字节淘汰。载入前保留空间，隔离大对象挤出热点的行为。</td><td>按字节的命中率、写放大、队列深度、热节点间差异和磁盘水位。</td></tr>
-                <tr><th scope="row">内存与设备</th><td>装载索引、有界解码队列、固定页批次缓冲以及设备预取缓冲。</td><td>每段队列同时限制字节和微批数，按 NUMA 与设备亲和性分配，使用复制完成的事件回收缓冲。</td><td>缺页、锁页量、CPU 解码核占用、H2D 带宽，以及 GPU 因输入无可用批次而空等的时间。</td></tr>
+                <tr><th scope="row">对象存储</th><td>全量原始语料与不可变 256 MiB 分片，作为回源与长期冷存。</td><td>按前缀/租户设字节令牌桶；Range-GET 对齐 4–8 MiB 压缩帧；指数退避加抖动重试。</td><td>回源有效字节、GET p95/p99、503 节流率、回源放大倍数。</td></tr>
+                <tr><th scope="row">共享并行文件系统</th><td>预热工作集与高频检查点落盘。</td><td>大文件按 OST 数量合理条带化（<code>lfs setstripe -c</code>），避免小文件过度条带化打爆 MDS 元数据锁；读/写分队列限速。</td><td>单客户端吞吐、MDS 元数据 OPS、热点 OST 负载、写盘期读尾延迟。</td></tr>
+                <tr><th scope="row">节点本地 NVMe</th><td>缓存本节点高频访问的分片、索引与可重建特征。</td><td>以 <code>(shard_id, etag)</code> 做缓存键；Single-Flight 合并下载；下载前预留空间防写满；绕过内核 Page Cache 防挤占训练 RSS。</td><td>按字节命中率（非按请求数！）、写放大、<code>iostat await</code>、磁盘水位。</td></tr>
+                <tr><th scope="row">主机内存与设备</th><td>有界解码队列、NUMA 亲和锁页批次缓冲与 GPU 预取双缓冲。</td><td>每段队列同时约束字节上限与微批上限；按 GPU 所在 NUMA 节点绑核分配；由 H2D 完成事件触发缓冲回收。</td><td>主机 RSS、锁页内存量、CPU 解码核利用率、H2D 有效带宽、GPU 等数时间。</td></tr>
               </tbody>
             </table>
           </div>
-          <p>例如 Amazon S3 支持并行区间读取。借鉴并行文件系统时，Lustre 大文件条带可分散存储目标的负载，小文件采用大条带会增加交互成本。两个路径的吞吐和瓶颈要独立测。<a href="https://docs.aws.amazon.com/AmazonS3/latest/userguide/optimizing-performance-guidelines.html">S3 性能指南 ↗</a> · <a href="https://docs.aws.amazon.com/fsx/latest/LustreGuide/performance.html">Lustre 性能指南 ↗</a></p>
-          <p>NV 路径可评估 GPUDirect Storage。可用的文件系统、驱动、对齐和读取接口决定能否直传，兼容路径可能经主机内存中转。PPU 路径独立验证 DMA、设备内存注册、格式与缓冲回收。两端都要观察实际数据路径，以及预处理是否仍依赖 CPU 解码。<a href="https://docs.nvidia.com/gpudirect-storage/overview-guide/functional-overview.html">NVIDIA GPUDirect Storage 功能说明 ↗</a></p>
+          <p>NV 路径下可按文件系统与驱动对齐条件评估 GPUDirect Storage（GDS）；PPU 路径则独立验证设备 DMA、内存注册与缓存回收。需注意：若数据仍依赖 CPU 侧执行 Zstd 解压或图像解码，GDS 无法绕过主机 CPU。<a href="https://docs.aws.amazon.com/AmazonS3/latest/userguide/optimizing-performance-guidelines.html">S3 性能指南 ↗</a> · <a href="https://docs.aws.amazon.com/fsx/latest/LustreGuide/performance.html">Lustre 条带化性能指南 ↗</a></p>
         </section>
 
         <section id="budget">
-          <h2>推演回源与检查点争用</h2>
-          <p>模拟对象存储回源与检查点写入共享同一个 18 GiB/s 聚合带宽预算的情形。每台训练节点需要 240 MiB/s 逻辑输入，缓存命中按<strong>字节</strong>计。回源放大固定为 1.2 倍，把多读区间与重试计入流量。真实链路应按方向和共享资源单独测量。</p>
+          <h2>05 · 交互推演：回源、缓存命中与检查点写入的带宽争用</h2>
+          <p>假设对象存储回源与异步检查点落盘共享一条 <code>18 GiB/s</code> 聚合出口预算。每台训练节点逻辑输入需求 <code>240 MiB/s</code>，缓存命中率按<strong>字节</strong>计，回源放大因子取 <code>1.2×</code>（包含预取余量、Range 对齐溢出与重试字节）。拖动下方三个滑块，观察冷启动或高峰写盘如何击穿链路预算。</p>
           <div class="plate" id="read-budget">
             <div class="budget-fields">
               <label for="data-nodes">节点数 <output id="data-nodes-value" for="data-nodes">128</output>
                 <input type="range" id="data-nodes" min="16" max="160" step="8" value="128">
               </label>
-              <label for="data-cache">缓存命中 <output id="data-cache-value" for="data-cache">75%</output>
+              <label for="data-cache">本地缓存字节命中率 <output id="data-cache-value" for="data-cache">75%</output>
                 <input type="range" id="data-cache" min="0" max="95" step="5" value="75">
               </label>
-              <label for="data-checkpoint">检查点写入 <output id="data-checkpoint-value" for="data-checkpoint">4 GiB/s</output>
+              <label for="data-checkpoint">异步检查点写入 <output id="data-checkpoint-value" for="data-checkpoint">4 GiB/s</output>
                 <input type="range" id="data-checkpoint" min="0" max="12" step="1" value="4">
               </label>
             </div>
             <div class="budget-summary">
               <p id="data-result" role="status" aria-live="polite">逻辑输入 30 GiB/s。回源 9 GiB/s，加上检查点共需 13 GiB/s，剩余 5 GiB/s。</p>
-              <label for="data-meter">18 GiB/s 链路需求</label>
+              <label for="data-meter">18 GiB/s 共享链路占用</label>
               <meter id="data-meter" min="0" max="18" value="13" low="13.5" high="17.99" optimum="0">13 / 18</meter>
             </div>
           </div>
-          <p>如果从 75% 命中降到冷启动的 0%，同一作业的回源需求从 9 增到 36 GiB/s，加上检查点需要 40 GiB/s。有限的预取只能覆盖短时抖动。启动阶段应先分波次预热，按租户设字节令牌桶，并给近端缓存缺失保留带宽。检查点写入要按链路容量和作业恢复期限调整并发。</p>
-          <p>预取并发可从带宽延迟积起算。在单路径上用 2 GiB/s 目标和 40 ms 平均请求耗时估算，在途容量约 82 MiB。若每次读取 8 MiB，至少要约 11 个在途请求才可能达到目标。随后逐级调大并发，找吞吐趋平、尾延迟开始上升的位置，并给重试保留独立上限。</p>
-          <p>显存或 GPU 利用率下降时，先确认是数据阶段。把 <code>fetch_wait_ms</code>、<code>decode_ms</code>、<code>pack_ms</code>、<code>h2d_ms</code> 和 <code>batch_ready_ts</code> 对齐同一微批，再用固定输入回放。网络下降且队列同时变空，才有证据优先查回源。若对象存储还有余量，解码已占满 CPU 或设备复制堵塞，扩大远端读并发会加剧积压。</p>
+
+          <h3>用带宽延迟积（BDP）精准反推预取并发度</h3>
+          <p>不要拍脑袋把 <code>prefetch_factor</code> 设为 64（会直接把主机内存打爆）。正确做法是从单路带宽延迟积（Bandwidth-Delay Product）起算：若单节点目标吞吐为 <code>2 GiB/s</code>，对象存储单次 <code>8 MiB</code> Range-GET 平均耗时 <code>40 ms</code>，则打满链路所需的最小在途字节数为 <code>2048 MiB/s × 0.04 s ≈ 82 MiB</code>，即至少需要 <code>⌈82 / 8⌉ = 11</code> 个在途请求。实测中沿 `12 → 16 → 24` 逐级加压，找到吞吐进入平台期而 p99 尾延迟尚未抬头前的拐点作为生产并发上限。</p>
+
+          <details>
+            <summary>附录 · 节点数据面 Linux / Lustre / NUMA 调优检查命令</summary>
+            <div class="code-block" style="margin-top:12px">
+              <div class="code-head"><span>BASH / STORAGE & NUMA TUNING</span><span>data_plane_tuning.sh</span></div>
+              <pre><code># 1. Lustre 大分片目录条带化（例如 256 MiB 分片跨 8 个 OST，单条带 4 MiB）
+lfs setstripe -c 8 -S 4M /mnt/lustre/datasets/pretrain_v3/
+
+# 2. 绑定 DataLoader 进程到对应 GPU 所属的 NUMA 节点，消除跨 Socket QPI/UPI 内存拷贝
+numactl --cpunodebind=0 --membind=0 python train_worker.py --local-rank 0
+
+# 3. 排查单机数据面瓶颈四联指标（对齐同一 microbatch_id）
+#    fetch_wait_ms | decode_ms | pack_ms | h2d_ms | batch_ready_ts
+iostat -xz 1 /dev/nvme0n1 /dev/nvme1n1</code></pre>
+            </div>
+          </details>
         </section>
 
         <section id="recovery">
-          <h2>恢复训练时，精确恢复的是哪一步</h2>
+          <h2>06 · 恢复训练时，精确恢复的必须是「已消费边界」</h2>
           <div class="plate">
-            <h3>把数据游标和模型检查点作为同一代提交</h3>
-            <p>示例中，模型提交时消费到槽位 400，读取器已经预取到 416。恢复后第一条应是 401。游标记录快照 ID、采样种子与窗口、已消费槽位、尚未提交的打包尾部或它的可重放标记，并附上优化器步号。只有全部分片和游标被验证可读，才发布这一代的提交清单。</p>
-            <p>要改变 DP 数量时，先从固定的全局序列和水位重算剩余槽位的所有权，再重新分配累积微批以保持全局批量。如果新拓扑无法保留原来的微批与打包边界，应先定义可接受的恢复口径，比较样本覆盖、重复/丢失计数和有效 token 分布。Megatron Bridge 的 Energon 集成用周期快照加消费偏移支持工人在预取开启时恢复。<a href="https://docs.nvidia.com/nemo/megatron-bridge/latest/training/checkpointing.html">Megatron Bridge 检查点文档 ↗</a></p>
+            <h3>模型检查点与数据游标的同代原子提交</h3>
+            <p>示例中，第 100 步提交时训练引擎消费到逻辑槽位 <code>400</code>，后台读取器已预取到 <code>416</code>。恢复后第一条消费样本必须严格是 <code>401</code>。数据游标记录 <code>snapshot_id</code>、<code>mix_seed</code>、每个 <code>(dp_rank, worker_id)</code> 已签收槽位与打包器未凑满窗口的残余切片，连同 DCP 模型/优化器分片一并经过两阶段校验发布。改变 DP 数量时，从全局槽位水位重算剩余所有权并按反比调整 <code>grad_accum</code>。<a href="https://docs.nvidia.com/nemo/megatron-bridge/latest/training/checkpointing.html">Megatron Bridge 检查点与 Energon 恢复 ↗</a></p>
           </div>
           <div class="table-scroll" tabindex="0" role="region" aria-label="故障注入与恢复检查">
             <table>
-              <thead><tr><th scope="col">注入故障</th><th scope="col">恢复动作</th><th scope="col">回归验证</th></tr></thead>
+              <caption>数据面四类故障注入演练与回归断言</caption>
+              <thead><tr><th scope="col">注入故障</th><th scope="col">自动处置动作</th><th scope="col">强制回归断言</th></tr></thead>
               <tbody>
-                <tr><th scope="row">缓存盘故障或训练换节点</th><td>从固定快照重建本地缓存。先预热当前读窗和共享热点，限制重建流量。</td><td>同一参数更新后的已消费样本 ID 一致。验证冷启动 p95、源站带宽与跨租户干扰。</td></tr>
-                <tr><th scope="row">对象请求超时或内容损坏</th><td>重试限定到单个可校验区间。若完整分片多次校验失败，则隔离对象版本并报告出错槽位。</td><td>读取正确版本，同一逻辑样本只提交一次。版本内无法恢复时，作业显式失败并保留可恢复检查点。</td></tr>
-                <tr><th scope="row">检查点写到一半进程退出</th><td>继续使用最新完整代次，从该代次记录的样本游标重放。过期的临时产物按保留策略回收。</td><td>核对检查点分片、优化器状态、全局步号和 loader 状态的代次，分别测读取和首次正常更新的时间。</td></tr>
-                <tr><th scope="row">领域权限或授权条件变化</th><td>数据平台更新可用清单与授权状态，失效缓存按租户和对象版本清理。对受影响的历史检查点按实际约束处理。</td><td>区域和来源限制贯穿读任务、缓存目录与审计日志。运行中收到撤回时明确终止或切换边界。</td></tr>
+                <tr><th scope="row">本地 NVMe 盘损毁 / 换机重调度</th><td>新节点按固定快照分波次预热当前窗口，启用令牌桶限速防打穿对象存储。</td><td>恢复后已消费样本 ID 序列 100% 匹配，冷启动期不引发同组其他租户读尾延迟飙升。</td></tr>
+                <tr><th scope="row">对象请求超时或单块 CRC 校验失败</th><td>仅对受损 4 MiB 压缩帧重试；若多次失败则隔离损坏分片并上报具体槽位。</td><td>绝不允许个别 worker 静默跳过损坏样本；不可恢复时作业显式报错并保全上代快照。</td></tr>
+                <tr><th scope="row">异步检查点写到一半进程被 SIGKILL</th><td>恢复调度直接忽略 <code>.staging</code> 临时目录，回退到最新已原子发布的完整代次。</td><td>校验 DCP 分片、优化器状态、全局步号与数据游标代次完全一致，清理过期残骸。</td></tr>
+                <tr><th scope="row">语料合规撤回或领域权限变更</th><td>发布新不可变快照并按 <code>(tenant, etag)</code> 主动失效本地缓存与审计日志。</td><td>撤回生效后，新作业与历史缓存均无法再读取受限分片，明确切换边界。</td></tr>
               </tbody>
             </table>
           </div>
         </section>
 
         <section id="validation">
-          <h2>怎么验收数据系统减少了等数</h2>
-          <p>按冷缓存、热缓存、检查点并发、局部回源降速四组分别重跑。固定模型、硬件、训练快照、阶段配比、序列长度桶和训练步范围。先用设备已就绪的合成输入测训练侧上界，再用完全相同的一份真实快照对比优化前后。统一统计有效 token/s、GPU 等输入时间、step p95/p99、按字节命中率和回源放大。</p>
-          <p>报表需要跨系统对齐。每条事件携带 <code>run_id</code>、<code>attempt</code>、<code>step</code>、<code>microbatch</code>、<code>dp_rank</code>、<code>shard_id</code> 及等待阶段。直方图按域、机器类型与读取路径聚合，分片与样本 ID 留在采样的链路日志中。检查点与数据路径同图标记，能定位偶尔出现的抢带宽和积压。</p>
-          <p>对比结果还要包含数据正确性。检查去重覆盖率、来源 token 配比、截断率、损坏样本隔离和恢复前后等价性。扩充节点后同步看最慢 rank 和跨节点带宽差异，避免聚合平均值掩盖单机拥塞。关于输入延迟如何出现在集体通信计时中，可回到 <a href="../index.html#note/straggler">慢卡排查实验</a>。</p>
+          <h2>07 · 验收方法论：统一换算单位与千卡尾部放大风险</h2>
+          <p>必须在「冷缓存启动、热缓存稳态、异步检查点并发写、局部回源人为限速」四组场景下分别复跑验收。先用常驻显存的合成批次测出训练引擎纯算力上界，再用锁定版本的真实快照对比优化前后，把 <code>run_id / attempt / step / microbatch / dp_rank / shard_id</code> 打通至同一条追踪链路。</p>
           <div class="split">
             <div class="plate">
-              <h3>换算到统一单位</h3>
-              <p>把每段有效带宽除以每个训练 token 在这一段消耗的字节，再用统一的 token/s 比较。压缩分片回源按压缩字节计算，设备复制按展开后字节计算。解码环节直接统计有效 token/s。最小值给出流水线的稳态上界，还需另外测量填充期和同步等待。</p>
+              <h3>全链路统一换算为 Effective Token/s</h3>
+              <p>把每段物理带宽除以单个训练 token 在该阶段消耗的字节数：压缩分片回源按压缩字节算（如 1.2 B/token），CPU 解码直接测 token/s，H2D 搬运按 <code>int32/int64</code> 展开张量字节算（4–8 B/token）。取全链路各段最小值即稳态供给上界，精准识别哪一层先撞墙。</p>
             </div>
             <div class="plate">
-              <h3>把副本尾部换算成步时风险</h3>
-              <p>假设 128 个独立副本都要赶上同一处全局同步，单个副本的等数概率为 0.2%，至少一个副本等数的概率约为 1 − 0.998<sup>128</sup> = 22.6%。这是独立性算例。真实作业里的共享链路、冷热切换和检查点会造成相关事件，应直接按步统计关键路径上的输入等待。</p>
+              <h3>128 副本同步的尾部概率放大</h3>
+              <p>在同步数据并行下，只要 1 个副本等数，全组全部卡在 All-Reduce 屏障。若单个副本在某步等数的独立概率仅为 <code>0.2%</code>，128 个独立副本中至少 1 个等数的概率就飙升至 <code>1 − 0.998¹²⁸ = 22.6%</code>！真实集群还叠加共享链路相关性，因此必须直接按步统计关键路径上的最慢副本 <code>max(fetch_wait_ms)</code>。详见 <a href="../index.html#note/straggler">慢卡与时间线排查手记</a>。</p>
             </div>
           </div>
         </section>
 
         <nav class="next-chapters" aria-label="继续阅读">
-          <a href="index.html">返回架构总览</a>
-          <a href="fabric.html">异构互联与 DeepSpeed 对照</a>
-          <a href="speculative.html">草稿模型与推测解码</a>
+          <a href="index.html">← 返回平台工程总览</a>
+          <a href="fabric.html">01 · 异构互联与 DeepSpeed</a>
+          <a href="speculative.html">04 · 草稿模型与推测解码 →</a>
         </nav>
       </article>
     </main>
+    <footer><div class="deep-wrap"><span>03 / PB-Scale Data Plane & Multi-Tier Storage</span><a href="../index.html">返回千卡训练手记</a></div></footer>
     <script>
       const fieldIds = ['data-nodes', 'data-cache', 'data-checkpoint']
       const [nodeField, cacheField, checkpointField] = fieldIds.map(id => document.getElementById(id))

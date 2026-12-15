@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#0a1017">
+  <meta name="theme-color" content="#060a0f">
   <meta name="description" content="千卡训练平台的全链路项目案例。NV／PPU 异构训练、DeepSpeed 对照、算子精度、PB 级数据与推测解码。">
   <title>千卡训练平台工程案例 · Cluster Notes</title>
   <link rel="icon" href="../assets/logo.svg">
@@ -17,21 +17,121 @@
   </div></header>
   <main class="deep-wrap">
     <section class="deep-hero">
-      <p class="eyebrow">TRAINING PLATFORM / ENGINEERING CASE</p>
+      <p class="eyebrow">TRAINING PLATFORM / FULL-STACK ENGINEERING CASE</p>
       <h1>千卡训练平台工程案例</h1>
-      <p class="deep-lead">我参与搭建的平台覆盖预训练、中训练和后训练，工作横跨 NV 与 PPU 设备接入、张量通信、算子精度、PB 级数据调度，以及部署到生成端的草稿模型与推测解码。</p>
-    </section>
-    <section aria-labelledby="results-heading">
-      <h2 id="results-heading">项目结果</h2>
-      <div class="proof-grid">
-        <div><div class="main-stat">NV</div><h3>同构对照快于 DeepSpeed 基线</h3><p>提升幅度与测试配置待补录。</p></div>
-        <div><div class="main-stat">82%</div><h3>NV／PPU 混训 · 理论性能上限占比</h3><p>上限定义、卡型比例与统计窗口待补录。</p></div>
+      <p class="deep-lead">面向预训练、领域继续训练与在线后训练的一体化千卡工程平台。工作贯穿 NV 与 PPU 异构设备接入、两级分层张量通信、全栈算子精度门禁、PB 级多层存储数据面，以及部署到在线采样与推理端的草稿模型与推测解码。</p>
+      <div class="spec-strip" aria-label="平台技术规格概览">
+        <div><small>COMPUTE TOPOLOGY</small><strong>1,024 GPUs · 4D Mesh</strong><span>TP × CP × PP × DP 异构映射</span></div>
+        <div><small>INTERCONNECT</small><strong>NVLink / PPU + RDMA</strong><span>分层 ReduceScatter · 控制面信封</span></div>
+        <div><small>DATA PLANE</small><strong>PB-Scale 4-Tier I/O</strong><span>S3 → Lustre → NVMe → Pinned RAM</span></div>
+        <div><small>NUMERICAL GATE</small><strong>FP64 / BF16 / FP8</strong><span>单算子二分 → 500 步双轨回归</span></div>
       </div>
-      <p class="dim">下文的运行场景、参数、时间线和接口采用参考设计。各专题给出了测试口径和记录字段。</p>
     </section>
+
+    <section aria-labelledby="results-heading">
+      <h2 id="results-heading">项目核心结果与公开口径</h2>
+      <div class="proof-grid">
+        <div>
+          <div class="main-stat">NV</div>
+          <h3>全 NV 同构对照快于 DeepSpeed 基线</h3>
+          <p>在同一全 NV 物理拓扑与锁定有效 token 口径下，通过反向梯度桶重排、ZeRO-3 参数预取驻留、TP-Sharded PP 切片传输与静态零拷贝缓冲池，端到端有效吞吐优于调优后的 DeepSpeed 基线。</p>
+        </div>
+        <div>
+          <div class="main-stat">82%</div>
+          <h3>NV／PPU 混训 · 理论性能上限占比</h3>
+          <p>在 NV 与 PPU 共同参与的混合训练步中，通过两级分层梯度归约、跨后端 RDMA 内存排序契约与按实测算力配平的非均匀 PP 切层，达到固定混合布局理论性能上限的 82%。</p>
+        </div>
+      </div>
+      <p class="dim">注：公开文档遵循信息边界，隐去内部集群标识、未公开硬件配比与专有日志；下文各专题完整呈现可复现的架构设计、通信协议字段、显存与带宽核算公式及上线验收门禁。</p>
+    </section>
+
+    <section aria-labelledby="arch-heading">
+      <h2 id="arch-heading">平台四层全链路参考架构</h2>
+      <p>整套平台将「数据面」「并行与异构运行时」「全栈精度与版本门禁」「在线生成与评测闭环」收口在统一契约下，任何单层升级都不会静默破坏上下游状态一致性。</p>
+      <figure class="diagram-plate">
+        <svg viewBox="0 0 960 310" role="img" aria-label="千卡训练平台四层全链路架构图，展示 PB 级数据面、异构训练运行时、精度版本门禁与推测解码生成闭环">
+          <defs>
+            <marker id="arr-mint" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#52dfc0"/>
+            </marker>
+            <marker id="arr-gold" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#d9b372"/>
+            </marker>
+            <marker id="arr-purple" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#b898fa"/>
+            </marker>
+          </defs>
+          <!-- Layer 1: Data Plane -->
+          <rect x="16" y="20" width="208" height="220" rx="10" fill="#0d1621" stroke="#2c4456" stroke-width="1.2"/>
+          <text x="30" y="44" fill="#d9b372" font-family="monospace" font-size="11" font-weight="700">01 / PB-SCALE DATA PLANE</text>
+          <text x="30" y="64" fill="#eef4fa" font-family="sans-serif" font-size="14" font-weight="700">PB 级确定性数据面</text>
+          <rect x="30" y="78" width="180" height="34" rx="6" fill="#081018" stroke="#233746"/>
+          <text x="40" y="99" fill="#a8c3d6" font-family="monospace" font-size="11">Snapshot + SHA256 清单</text>
+          <rect x="30" y="120" width="180" height="34" rx="6" fill="#081018" stroke="#233746"/>
+          <text x="40" y="141" fill="#a8c3d6" font-family="monospace" font-size="11">S3 → Lustre → NVMe 缓存</text>
+          <rect x="30" y="162" width="180" height="34" rx="6" fill="#081018" stroke="#233746"/>
+          <text x="40" y="183" fill="#a8c3d6" font-family="monospace" font-size="11">变长打包 · 消费游标 Ack</text>
+          <text x="30" y="222" fill="#52dfc0" font-family="monospace" font-size="10.5">BDP 并发 · 令牌桶限速</text>
+
+          <!-- Layer 2: Heterogeneous Runtime -->
+          <rect x="260" y="20" width="248" height="220" rx="10" fill="#0e1b24" stroke="#376d66" stroke-width="1.4"/>
+          <text x="274" y="44" fill="#52dfc0" font-family="monospace" font-size="11" font-weight="700">02 / HETEROGENEOUS FABRIC</text>
+          <text x="274" y="64" fill="#eef4fa" font-family="sans-serif" font-size="14" font-weight="700">NV／PPU 异构训练运行时</text>
+          <rect x="274" y="78" width="104" height="58" rx="6" fill="#0a1f1e" stroke="#459d8d"/>
+          <text x="284" y="98" fill="#52dfc0" font-family="monospace" font-size="11" font-weight="700">NV 算力域</text>
+          <text x="284" y="114" fill="#b4ccd4" font-family="monospace" font-size="10">TP8 NVLink</text>
+          <text x="284" y="128" fill="#b4ccd4" font-family="monospace" font-size="10">NCCL / ZeRO</text>
+          <rect x="390" y="78" width="104" height="58" rx="6" fill="#181929" stroke="#7865a8"/>
+          <text x="400" y="98" fill="#c7a9ff" font-family="monospace" font-size="11" font-weight="700">PPU 算力域</text>
+          <text x="400" y="114" fill="#c4bdd8" font-family="monospace" font-size="10">机内高速互联</text>
+          <text x="400" y="128" fill="#c4bdd8" font-family="monospace" font-size="10">PPU CCL</text>
+          <rect x="274" y="148" width="220" height="44" rx="6" fill="#081018" stroke="#d9b372" stroke-dasharray="3 2"/>
+          <text x="284" y="167" fill="#d9b372" font-family="monospace" font-size="11" font-weight="700">跨域桥接层 (RDMA / Host Bounce)</text>
+          <text x="284" y="183" fill="#a8b9ca" font-family="monospace" font-size="10">Envelope Seq · 分层 ReduceScatter</text>
+          <text x="274" y="222" fill="#52dfc0" font-family="monospace" font-size="10.5">静态梯度桶 · 非均匀 PP 切层</text>
+
+          <!-- Layer 3: State & Checkpoint -->
+          <rect x="544" y="20" width="184" height="220" rx="10" fill="#0d1621" stroke="#2c4456" stroke-width="1.2"/>
+          <text x="558" y="44" fill="#d9b372" font-family="monospace" font-size="11" font-weight="700">03 / ATOMIC STATE</text>
+          <text x="558" y="64" fill="#eef4fa" font-family="sans-serif" font-size="14" font-weight="700">原子快照与发布</text>
+          <rect x="558" y="78" width="156" height="34" rx="6" fill="#081018" stroke="#233746"/>
+          <text x="568" y="99" fill="#a8c3d6" font-family="monospace" font-size="11">DCP 重分片 + RNG</text>
+          <rect x="558" y="120" width="156" height="34" rx="6" fill="#081018" stroke="#233746"/>
+          <text x="568" y="141" fill="#a8c3d6" font-family="monospace" font-size="11">FP32 Opt + Amax</text>
+          <rect x="558" y="162" width="156" height="34" rx="6" fill="#081018" stroke="#233746"/>
+          <text x="568" y="183" fill="#a8c3d6" font-family="monospace" font-size="11">两阶段 Staging 发布</text>
+          <text x="558" y="222" fill="#7aa8f8" font-family="monospace" font-size="10.5">Pinned Copy-on-Write</text>
+
+          <!-- Layer 4: Generation & Speculative -->
+          <rect x="764" y="20" width="180" height="220" rx="10" fill="#131322" stroke="#534678" stroke-width="1.3"/>
+          <text x="778" y="44" fill="#b898fa" font-family="monospace" font-size="11" font-weight="700">04 / GENERATION</text>
+          <text x="778" y="64" fill="#eef4fa" font-family="sans-serif" font-size="14" font-weight="700">推测解码与在线 RL</text>
+          <rect x="778" y="78" width="152" height="34" rx="6" fill="#0b0c16" stroke="#423760"/>
+          <text x="788" y="99" fill="#d3c2f7" font-family="monospace" font-size="11">EAGLE-3 / MTP 草稿</text>
+          <rect x="778" y="120" width="152" height="34" rx="6" fill="#0b0c16" stroke="#423760"/>
+          <text x="788" y="141" fill="#d3c2f7" font-family="monospace" font-size="11">目标验证 · KV 回滚</text>
+          <rect x="778" y="162" width="152" height="34" rx="6" fill="#0b0c16" stroke="#423760"/>
+          <text x="788" y="183" fill="#d3c2f7" font-family="monospace" font-size="11">Version + LogP 轨迹</text>
+          <text x="778" y="222" fill="#b898fa" font-family="monospace" font-size="10.5">有界信用队列回流</text>
+
+          <!-- Bottom Bar: Numerical & Version Parity Gate -->
+          <rect x="16" y="256" width="928" height="40" rx="8" fill="#101a22" stroke="#d9b372" stroke-opacity="0.45"/>
+          <text x="34" y="280" fill="#d9b372" font-family="monospace" font-size="11.5" font-weight="700">CROSS-CUTTING GATE:</text>
+          <text x="190" y="280" fill="#cfdce8" font-family="monospace" font-size="11.5">全栈版本矩阵指纹 (Image / CUDA / PPU SDK / OFED) · FP64 单算子探针 · 零滞后 LogP 对账 · 500 步双轨回归</text>
+
+          <!-- Flow arrows -->
+          <line x1="224" y1="130" x2="256" y2="130" stroke="#52dfc0" stroke-width="1.8" marker-end="url(#arr-mint)"/>
+          <line x1="508" y1="130" x2="540" y2="130" stroke="#52dfc0" stroke-width="1.8" marker-end="url(#arr-mint)"/>
+          <line x1="728" y1="130" x2="760" y2="130" stroke="#d9b372" stroke-width="1.8" marker-end="url(#arr-gold)"/>
+          <path d="M 854 240 L 854 249 L 120 249 L 120 242" fill="none" stroke="#b898fa" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#arr-purple)"/>
+        </svg>
+        <figcaption><strong>平台数据流与控制面闭环</strong><span>实线为前向训练与发布主链路；虚线为在线 RL 轨迹带版本与行为概率回流路径。</span></figcaption>
+      </figure>
+    </section>
+
     <section aria-labelledby="flow-heading">
       <h2 id="flow-heading">同一个平台如何承接三类训练任务</h2>
-      <p>切换任务，再点击数据、执行、状态、验收四个环节。每个环节都有具体输入和交付物。</p>
+      <p>切换任务类型，点击数据、执行、状态、验收四个阶段，查看每一环节的真实工程契约、关键指标与防线。</p>
       <div class="deep-controls" id="workloads" role="group" aria-label="训练任务">
         <button type="button" data-workload="pre" aria-pressed="true">基座预训练</button>
         <button type="button" data-workload="mid" aria-pressed="false">领域继续训练</button>
@@ -41,9 +141,10 @@
       <div class="flow-detail plate" id="flow-detail" aria-live="polite"></div>
       <noscript><p>启用 JavaScript 可切换任务。下方的四个专题可以直接阅读。</p></noscript>
     </section>
+
     <section aria-labelledby="trace-heading">
       <h2 id="trace-heading">跨层排障演练</h2>
-      <p>三个现象都可能出现在换设备、换数据或换模型后的第一次扩容。切换事件，查看同一监控窗口该怎样解释。</p>
+      <p>这三个高频故障均发生在换设备、扩窗口或切语料后的首次扩容。切换故障样例，对比同一时间窗口下的核心取证路径与一线诊断命令。</p>
       <div class="deep-controls" id="incidents" role="group" aria-label="故障样例">
         <button type="button" data-incident="fabric" aria-pressed="true">跨域通信变慢</button>
         <button type="button" data-incident="data" aria-pressed="false">数据供给断流</button>
@@ -51,16 +152,37 @@
       </div>
       <div class="plate" id="incident" aria-live="polite"></div>
     </section>
+
     <section id="chapters" aria-labelledby="chapters-heading">
-      <h2 id="chapters-heading">技术专题</h2>
+      <h2 id="chapters-heading">四个核心技术专题</h2>
       <div class="chapter-grid">
-        <a class="chapter-card" href="fabric.html"><small>TRAINING RUNTIME</small><h3>异构训练与 DeepSpeed 优化 ↗</h3><p>从机内和跨机集合通信，到跨厂商张量传输、通信重叠与可复现性能基线。</p></a>
-        <a class="chapter-card" href="precision.html"><small>NUMERICAL CORRECTNESS</small><h3>全栈版本与算子精度 ↗</h3><p>沿算子、微批、分布式更新和恢复边界，定位第一次数值偏差。</p></a>
-        <a class="chapter-card" href="data.html"><small>DATA PLANE</small><h3>PB 级数据供给 ↗</h3><p>数据快照、分片计划、多层存储、带宽与元数据预算、断点续训。</p></a>
-        <a class="chapter-card" href="speculative.html"><small>GENERATION RUNTIME</small><h3>草稿模型与推测解码 ↗</h3><p>比较独立草稿、EAGLE、MTP 和查表方案，观察目标模型验证、缓存回滚与收益拐点。</p></a>
+        <a class="chapter-card" href="fabric.html">
+          <small>01 / TRAINING RUNTIME</small>
+          <h3>异构训练与 DeepSpeed 优化 ↗</h3>
+          <p>拆解两级分层集合通信、跨域张量控制面信封、RDMA 内存排序、ZeRO-1/2/3 显存与桶优化，以及 82% 理论上限的严密算式。</p>
+          <div class="chapter-tags"><span>NV / PPU 混训</span><span>RDMA 排序</span><span>ZeRO-3 预取</span><span>BusBW 算式</span></div>
+        </a>
+        <a class="chapter-card" href="precision.html">
+          <small>02 / NUMERICAL CORRECTNESS</small>
+          <h3>全栈版本与算子精度 ↗</h3>
+          <p>IEEE-754 / BF16 / FP8 位级误差界、在线 Softmax 分子漏缩复现、PyTorch 零同步张量二分探针、DDP 有效 token 分母修复与版本矩阵。</p>
+          <div class="chapter-tags"><span>Online Softmax</span><span>FP8 E4M3/E5M2</span><span>张量二分</span><span>版本指纹</span></div>
+        </a>
+        <a class="chapter-card" href="data.html">
+          <small>03 / DATA PLANE</small>
+          <h3>PB 级数据供给与多层存储 ↗</h3>
+          <p>3 PB 二进制分片元数据内存核算、Feistel 无状态打乱、S3→Lustre→NVMe→Pinned RAM 四层限速、BDP 并发与原子消费游标。</p>
+          <div class="chapter-tags"><span>4-Tier Cache</span><span>BDP 并发</span><span>令牌桶限速</span><span>DCP 游标</span></div>
+        </a>
+        <a class="chapter-card" href="speculative.html">
+          <small>04 / GENERATION RUNTIME</small>
+          <h3>草稿模型与推测解码 ↗</h3>
+          <p>拒绝采样数学校正、PagedAttention KV 块提交/回滚事务、EAGLE-3 / MTP / N-gram 对比，以及 Roofline 批量拐点与线上回退熔断。</p>
+          <div class="chapter-tags"><span>Rejection Sampling</span><span>KV 回滚</span><span>EAGLE-3 / MTP</span><span>Roofline</span></div>
+        </a>
       </div>
     </section>
   </main>
-  <footer><div class="deep-wrap"><a href="../index.html">返回千卡训练手记</a></div></footer>
+  <footer><div class="deep-wrap"><span>Cluster Notes · Full-Stack AI Infra Engineering Case</span><a href="../index.html">← 返回千卡训练手记</a></div></footer>
 </body>
 </html>

@@ -30,8 +30,10 @@
 | --- | --- | --- |
 | 预训练 | [集体通信变慢，究竟是谁在等谁？](notes/01-straggler.md) | 切换输入延迟，对齐四个 rank 的时间线 |
 | 预训练 | [断点恢复后，为什么同一批样本又出现了？](notes/02-resume.md) | 对照连续运行与中断恢复的样本序列 |
+| 预训练 | [显存还剩 15 GB，为什么先 OOM 或触发 NCCL Watchdog？](notes/07-alloc-watchdog.md) | 排查分配器段分裂、`record_stream` 与 Watchdog 雪崩 |
 | 中训练 | [窗口拉长后，为什么只有几张卡 OOM？](notes/03-context.md) | 按长度、流水线级与执行阶段拆分显存峰值 |
 | 中训练 | [多篇文档打包后，下一篇能看到上一篇吗？](notes/04-packing.md) | 切换因果掩码，观察跨样本注意力 |
+| 中训练 | [NV 与 PPU 混训第 400 步突然卡死或发散，先查哪一层？](notes/08-hetero-sync.md) | 按控制面信封、RDMA 可见性与 FP32 归约三层定位 |
 | 后训练 | [采样吞吐提高了，策略为什么越来越旧？](notes/05-rollout.md) | 改变版本差阈值，检查被过滤的轨迹 |
 | 后训练 | [SFT 损失下降，模型却在复述问题](notes/06-sft-loss.md) | 对齐目标 token、标签与移位后的损失 |
 

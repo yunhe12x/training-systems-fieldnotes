@@ -38,6 +38,8 @@ export async function compile() {
       html: marked
         .parse(text)
         .replace(/<(\/?)(h[2-5])>/g, (_, slash, tag) => '<' + slash + 'h' + (Number(tag[1]) + 1) + '>')
+        .replace(/<table>/g, '<div class="table-scroll"><table>')
+        .replace(/<\/table>/g, '</table></div>')
         .replace('<!-- demo -->', '<section class="experiment"></section>'),
     })
   }
