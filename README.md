@@ -27,7 +27,7 @@
 | 切换融合路径后跨行串扰 | [SwiGLU 与壁仞排查路径](docs/systems/fusion.html) · [check_fusion.py](docs/systems/check_fusion.py) 在 CPU 注入行距错误，验证 54 个组合，不能归因于厂商 |
 | 相同损失与相反更新 | [JAX 与 PyTorch](docs/systems/parity.html) · 两个框架、六组对照、16 步、动作 VJP 的独立解析检查 |
 | 相同轨迹，重跑不一致 | [GPU 确定性审计](docs/systems/determinism.html) · 历史 PPO 实验、池化梯度分解和单机 CPU 对照 |
-| 编译后动作偏移 | [美的 VLA 推理](https://yunhe12x.github.io/haokun12x.github.io/systems/inference/vla.html) · 比较同输入和独立滚动，再用 60 组 CUDA 对照检查注意力写入范围 |
+| 编译后动作偏移 | [美的 VLA 推理](https://yunhe12x.github.io/systems/inference/vla.html) · 比较同输入和独立滚动，再用 60 组 CUDA 对照检查注意力写入范围 |
 
 使用 `python docs/systems/check_fusion.py` 运行纯 Python 反例。数值对齐实验所用 Python 版本和依赖见 [check_parity.py](docs/systems/check_parity.py) 文件首部。在已安装这些依赖的独立环境中运行 `python docs/systems/check_parity.py`。加上 `--write-js parity-data.js` 可在当前目录重建网页测量文件，先与 `docs/systems/parity-data.js` 比对版本、输入摘要和数值再决定是否替换。页面读取静态数据，离线阅读无需安装 Python。
 

@@ -47,4 +47,4 @@ ratio[t] = exp(logp_target[t] − logp_recorded_behavior[t])
 
 验收时把生成 token/s、通过筛选的有效 token/s、参与更新的有效 token/s 并排报告。同步查看各长度桶的保留率、同版概率误差、版本滞后分布和独立评测。若只有生成更快，或通过删掉长回答换来了更新提速，就需要重新设定队列和采样预算。
 
-[verl 的 Rollout Correction](https://verl.readthedocs.io/en/latest/algo/rollout_corr.html) · [同版输出漂移的另一种排法](https://yunhe12x.github.io/haokun12x.github.io/systems/inference/vla.html#drift)
+[verl 的 Rollout Correction](https://verl.readthedocs.io/en/latest/algo/rollout_corr.html) · [同版输出漂移的另一种排法](https://yunhe12x.github.io/systems/inference/vla.html#drift)

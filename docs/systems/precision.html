@@ -35,7 +35,7 @@
     <header class="deep-bar">
       <div>
         <a class="deep-brand" href="../index.html"><img src="../assets/logo.svg" width="28" height="28" alt="" /> 训练框架</a>
-        <nav aria-label="站点导航"><a href="./index.html">工程案例</a><a href="./fabric.html">异构训练</a><a href="./data.html">PB 级数据</a><a href="https://yunhe12x.github.io/haokun12x.github.io/#training">个人主页 ↖</a></nav>
+        <nav aria-label="站点导航"><a href="./index.html">工程案例</a><a href="./fabric.html">异构训练</a><a href="./data.html">PB 级数据</a><a href="https://yunhe12x.github.io/#training">个人主页 ↖</a></nav>
       </div>
     </header>
     <main class="deep-wrap">
@@ -103,7 +103,7 @@ l_i = l_i * alpha + l_ij                        # 分母更新：旧分母已缩
 m_i = m_ij</code></pre>
           </div>
           <p><strong>改完一行后，怎样找出仍然漏掉的列？</strong> 用完整块和块宽前后各一列的输入，把 V 设成只有末尾有效列为 1 的指示向量。这样输出直接等于那些列的注意力质量。再对全掩码行检查约定的空行结果与梯度。<a href="https://arxiv.org/abs/1805.02867">Online Softmax</a> · <a href="https://arxiv.org/abs/2205.14135">FlashAttention</a></p>
-          <div class="callout"><strong>真实项目中的另一个反例</strong><p>在美的 VLA 推理加速中，动作解码需要覆盖 1,028 列，固定 1,024 列的实现漏掉了最后四列。前 1,024 列仍可独立归一化，概率和检查会放过错误。这和上面的分子漏缩有不同的触发条件。<a href="https://yunhe12x.github.io/haokun12x.github.io/systems/inference/vla.html#tail">看末四列实验与修复 →</a></p></div>
+          <div class="callout"><strong>真实项目中的另一个反例</strong><p>在美的 VLA 推理加速中，动作解码需要覆盖 1,028 列，固定 1,024 列的实现漏掉了最后四列。前 1,024 列仍可独立归一化，概率和检查会放过错误。这和上面的分子漏缩有不同的触发条件。<a href="https://yunhe12x.github.io/systems/inference/vla.html#tail">看末四列实验与修复 →</a></p></div>
         </section>
 
         <section id="bisect">
