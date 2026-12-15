@@ -1,0 +1,350 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#060a0f">
+  <title>从一个 Job 追到 8 个 rank · Kubernetes 源码对读</title>
+  <meta name="description" content="用 2 节点 × 4 GPU 的多模态训练作业推演队列准入、调度插件、NUMA 拓扑与 CRI。沿 Kubernetes v1.34.1 的固定源码定位作业停在何处。">
+  <link rel="icon" href="../assets/logo.svg">
+  <link rel="stylesheet" href="source-atlas.css">
+  <link rel="stylesheet" href="cluster-sources.css">
+  <script src="cluster-sources.js" defer></script>
+</head>
+<body id="top">
+  <header class="deep-bar">
+    <div>
+      <a class="deep-brand" href="cluster.html#scheduling"><img src="../assets/logo.svg" width="28" height="28" alt="">返回集群调度</a>
+      <nav aria-label="Kubernetes 源码章节">
+        <a href="#lab">演练</a><a href="#api">API</a><a href="#scheduler">调度器</a><a href="#kubelet">kubelet</a><a href="#cri">CRI</a>
+      </nav>
+    </div>
+  </header>
+  <main class="deep-wrap">
+    <section class="deep-hero">
+      <div class="eyebrow">Cluster　/　Kubernetes v1.34.1</div>
+      <h1>从一个 Job <span>追到 8 个 rank</span></h1>
+      <p class="deep-lead">研究员提交了具身动作模型的继续训练作业。两个训练 Pod 各要 4 张 GPU 和 16 个 CPU，必须落在同一 RDMA 域的两台机器上。每个 Pod 启动 4 个进程，固定 8 个 rank 到齐才开始同步训练。</p>
+      <p class="intro">沿用<a href="cluster.html#jobs">项目中的多机启动问题</a>，改用 Indexed Job 和构造数据对读 <a href="#versions">Kubernetes 公开源码</a>。插件和配置用于方案推演，不代表具体生产改造或上游贡献。</p>
+    </section>
+    <section id="lab" aria-labelledby="lab-title">
+      <h2 id="lab-title">8 张空卡，三种分布</h2>
+      <p class="scope">三台候选机都在同一机房和 RDMA 域，CPU 与内存充足。每台有两个 NUMA 节点，设备都上报所属 NUMA。假设一个训练容器的 4 张卡必须位于同一 NUMA 节点。先只改 GPU 的分布。</p>
+      <div class="atlas-panel" id="placement" hidden>
+        <div class="scenario">
+          <div class="framework-select" role="group" aria-label="选择 8 张可用 GPU 的分布">
+            <button type="button" data-layout="fragment" aria-pressed="true">跨机器分散</button>
+            <button type="button" data-layout="split" aria-pressed="false">机内跨 NUMA</button>
+            <button type="button" data-layout="aligned" aria-pressed="false">两机均对齐</button>
+          </div>
+          <div class="options">
+            <label><input type="checkbox" id="admitted" checked>队列已准入</label>
+            <label><input type="checkbox" id="permit" checked>模拟 Permit 等齐两个 Pod</label>
+          </div>
+        </div>
+        <div class="atlas-detail">
+          <div class="inventory">
+            <span class="source-kicker">可用 GPU　/　调度前快照</span>
+            <div class="node-grid">
+              <span>主机</span><span>NUMA 0</span><span>NUMA 1</span><span>合计</span>
+            </div>
+            <div id="nodes"></div>
+            <p id="counts"></p>
+          </div>
+          <div class="diagnosis" aria-live="polite" aria-atomic="true">
+            <span class="source-kicker" id="phase"></span>
+            <h3 id="verdict"></h3>
+            <p id="why"></p>
+            <a id="follow" href="#scheduler">追到对应源码 ↓</a>
+          </div>
+        </div>
+      </div>
+      <noscript>4 + 2 + 2 只有一台机器能容纳一个 Pod。4 + 4 若其中一台分成 2 + 2，节点上的严格拓扑策略仍会拒绝。下方所有源码链接均可直接阅读。</noscript>
+      <p class="reading-note">这是一次调度尝试的静态推演，假设没有其他作业改变资源。按每个阶段可观察到的证据，依次看 <a href="#api">Job 是否生成 Pod</a>、<a href="#scheduler">Pod 是否绑定</a>、<a href="#kubelet">节点是否接纳</a> 和 <a href="#cri">容器是否启动</a>。</p>
+    </section>
+    <section id="api" aria-labelledby="api-title">
+      <span class="source-kicker">01　/　API server → Job controller</span>
+      <h2 id="api-title">Job 已经创建，为什么还看不到两个 Pod？</h2>
+      <p class="scope">举例采用 batch/v1 的 Indexed Job，parallelism 和 completions 都设为 2。两个完成索引分别作为训练启动器的节点序号。用同组标签和主机级硬反亲和约束不同主机，另用节点亲和性限定指定的 RDMA 域。仅设并行度无法表达这些约束。</p>
+      <article class="atlas-detail">
+        <div class="path-summary">
+          <h3>一次创建请求的边界</h3>
+          <p>先看非 dry-run 的 Job 创建请求。API server 解码对象，运行适用的修改型准入逻辑，再走资源策略校验、验证型准入和存储。这里回答的是“允许写入这份对象吗”。</p>
+          <p>一个容易误读的细节是闭包顺序。<code>requestFunc</code> 的定义在修改型准入之前，实际调用在其之后。遇到准入拒绝，先核对响应里针对的资源、字段和原因。</p>
+          <div class="checkpoint"><b>排查依据</b><p>Job 有 UID 后，以它关联控制器事件和子 Pod 的 ownerReferences。若模板生成的 Pod 被单独拒绝，Job 仍然存在。</p></div>
+        </div>
+        <ol class="source-list">
+          <li>
+            <b>接收创建请求</b>
+            <p>按目标版本解码。修改型准入完成后，才通过闭包把验证回调交给存储实现。</p>
+            <a href="https://github.com/kubernetes/kubernetes/blob/93248f9ae092f571eb870b7664c534bfc7d00f03/staging/src/k8s.io/apiserver/pkg/endpoints/handlers/create.go#L116-L132" title="staging/src/k8s.io/apiserver/pkg/endpoints/handlers/create.go">decoder.Decode <span>create.go L116–132 ↗</span></a>
+            <a href="https://github.com/kubernetes/kubernetes/blob/93248f9ae092f571eb870b7664c534bfc7d00f03/staging/src/k8s.io/apiserver/pkg/endpoints/handlers/create.go#L182-L209" title="staging/src/k8s.io/apiserver/pkg/endpoints/handlers/create.go">createHandler → requestFunc <span>create.go L182–209 ↗</span></a>
+          </li>
+          <li>
+            <b>Job 的 REST 存储</b>
+            <p>Job 复用通用 Store，并指定 job.Strategy。BeforeCreate 与验证回调都成功才进入写入分支。</p>
+            <a href="https://github.com/kubernetes/kubernetes/blob/93248f9ae092f571eb870b7664c534bfc7d00f03/pkg/registry/batch/job/storage/storage.go#L59-L82" title="pkg/registry/batch/job/storage/storage.go">NewREST <span>storage.go L59–82 ↗</span></a>
+            <a href="https://github.com/kubernetes/kubernetes/blob/93248f9ae092f571eb870b7664c534bfc7d00f03/staging/src/k8s.io/apiserver/pkg/registry/generic/registry/store.go#L501-L526" title="staging/src/k8s.io/apiserver/pkg/registry/generic/registry/store.go">Store.create <span>store.go L501–526 ↗</span></a>
+          </li>
+          <li>
+            <b>持久化一个对象</b>
+            <p>以期望版本 0 尝试创建 key。已存在时返回冲突，整个请求只涉及这个 Job 对象。</p>
+            <a href="https://github.com/kubernetes/kubernetes/blob/93248f9ae092f571eb870b7664c534bfc7d00f03/staging/src/k8s.io/apiserver/pkg/storage/etcd3/store.go#L295-L317" title="staging/src/k8s.io/apiserver/pkg/storage/etcd3/store.go">store.Create → OptimisticPut <span>store.go L295–317 ↗</span></a>
+          </li>
+        </ol>
+      </article>
+      <article class="atlas-detail">
+        <div class="path-summary">
+          <h3>先看队列，再看控制器</h3>
+          <p>假设接入 Kueue 并用挂起的 Job 等待队列。Workload 按两份 Pod 请求核算 8 GPU、32 CPU 及内存，预留配额后还需通过适用的 AdmissionChecks。这里先不启用拓扑感知准入。</p>
+          <p>队列放行并解除挂起后，Job 控制器才按剩余完成量与并行度补 Pod。每个 Pod 仍有独立的创建请求、UID 和调度过程。</p>
+          <div class="checkpoint"><b>排查依据</b><p>区分 Workload 仍在等配额、Job 仍挂起、控制器创建 Pod 失败三种状态。确认已有待调度的 Pod 后，再追 kube-scheduler。</p></div>
+        </div>
+        <ol class="source-list">
+          <li>
+            <b>队列控制器的独立决策</b>
+            <p>看 PodSet 总需求、配额预留、附加检查和 Admitted 条件。这里引用 Kueue 官方文档。</p>
+            <a href="https://kueue.sigs.k8s.io/docs/concepts/workload/">Workload ↗</a>
+            <a href="https://kueue.sigs.k8s.io/docs/concepts/admission_check/">Admission checks ↗</a>
+          </li>
+          <li>
+            <b>挂起与目标并行度</b>
+            <p>挂起分支会处理已有活跃 Pod 并返回。正常分支结合 parallelism 和未完成数计算目标。</p>
+            <a href="https://github.com/kubernetes/kubernetes/blob/93248f9ae092f571eb870b7664c534bfc7d00f03/pkg/controller/job/job_controller.go#L1643-L1686" title="pkg/controller/job/job_controller.go">Controller.manageJob <span>job_controller.go L1643–1686 ↗</span></a>
+          </li>
+          <li>
+            <b>生成两个索引的 Pod</b>
+            <p>为模板添加索引环境变量，再为每个索引写入注解、设置主机名并发出创建请求。</p>
+            <a href="https://github.com/kubernetes/kubernetes/blob/93248f9ae092f571eb870b7664c534bfc7d00f03/pkg/controller/job/job_controller.go#L1753-L1757" title="pkg/controller/job/job_controller.go">addCompletionIndexEnvVariables <span>job_controller.go L1753–1757 ↗</span></a>
+            <a href="https://github.com/kubernetes/kubernetes/blob/93248f9ae092f571eb870b7664c534bfc7d00f03/pkg/controller/job/job_controller.go#L1774-L1797" title="pkg/controller/job/job_controller.go">CreatePodsWithGenerateName <span>job_controller.go L1774–1797 ↗</span></a>
+          </li>
+        </ol>
+      </article>
+    </section>
+    <section id="scheduler" aria-labelledby="scheduler-title">
+      <span class="source-kicker">02　/　Scheduling framework</span>
+      <h2 id="scheduler-title">第一台有空位，第二台放不下，在哪里等？</h2>
+      <p class="scope">在这个版本中，ScheduleOne 对单个 Pod 运行调度周期，再异步进入绑定周期。后一个 Pod 可以继续选节点。先用原生插件解释 4 + 2 + 2，再推演怎样通过扩展等待组内成员。</p>
+      <article class="atlas-detail">
+        <div class="path-summary">
+          <h3>Filter 决定可行性，Score 比较可行节点</h3>
+          <p>按设备插件上报的 <code>nvidia.com/gpu</code> 扩展资源计算。可用量取节点可分配值减去已请求值。A02 和 A03 各余 2 张，单个 Pod 的 4 卡请求不能拆到两台主机。</p>
+          <p>4 + 2 + 2 时，第一个 Pod 只有 A01 可选，源码会直接跳过打分。4 + 4 时，多个候选才有比较空间。若配置了拓扑偏好插件，其归一分数按权重加入总分。</p>
+          <p>若同一 RDMA 域是硬要求，应先限定候选域。只给跨域节点较低的分数，在资源紧张时仍可能选中它。</p>
+          <div class="checkpoint"><b>排查依据</b><p>先对比节点的 allocatable、已请求资源和调度失败事件。抢占需要存在能解除单机约束的候选，调高优先级也无法让每台物理上限为 2 卡的节点承接 4 卡请求。</p></div>
+        </div>
+        <ol class="source-list">
+          <li>
+            <b>周期与候选数量</b>
+            <p>先选节点，再异步绑定。零候选返回 FitError，一个候选直接返回，多个才进入 prioritizeNodes。</p>
+            <a href="https://github.com/kubernetes/kubernetes/blob/93248f9ae092f571eb870b7664c534bfc7d00f03/pkg/scheduler/schedule_one.go#L114-L136" title="pkg/scheduler/schedule_one.go">ScheduleOne <span>schedule_one.go L114–136 ↗</span></a>
+            <a href="https://github.com/kubernetes/kubernetes/blob/93248f9ae092f571eb870b7664c534bfc7d00f03/pkg/scheduler/schedule_one.go#L442-L470" title="pkg/scheduler/schedule_one.go">schedulePod <span>schedule_one.go L442–470 ↗</span></a>
+          </li>
+          <li>
+            <b>扩展资源检查</b>
+            <p>Filter 逐个调用启用的插件。NodeResourcesFit 读取预计算的请求，逐类比较余额。此处不走 DRA 分支。</p>
+            <a href="https://github.com/kubernetes/kubernetes/blob/93248f9ae092f571eb870b7664c534bfc7d00f03/pkg/scheduler/framework/runtime/framework.go#L909-L926" title="pkg/scheduler/framework/runtime/framework.go">RunFilterPlugins <span>framework.go L909–926 ↗</span></a>
+            <a href="https://github.com/kubernetes/kubernetes/blob/93248f9ae092f571eb870b7664c534bfc7d00f03/pkg/scheduler/framework/plugins/noderesources/fit.go#L509-L531" title="pkg/scheduler/framework/plugins/noderesources/fit.go">Fit.Filter <span>fit.go L509–531 ↗</span></a>
+            <a href="https://github.com/kubernetes/kubernetes/blob/93248f9ae092f571eb870b7664c534bfc7d00f03/pkg/scheduler/framework/plugins/noderesources/fit.go#L617-L656" title="pkg/scheduler/framework/plugins/noderesources/fit.go">fitsRequest <span>fit.go L617–656 ↗</span></a>
+          </li>
+          <li>
+            <b>有候选时的打分</b>
+            <p>按节点并行计算插件分数，执行可选的 NormalizeScore，再累加各插件分数与权重的乘积。</p>
+            <a href="https://github.com/kubernetes/kubernetes/blob/93248f9ae092f571eb870b7664c534bfc7d00f03/pkg/scheduler/framework/runtime/framework.go#L1163-L1207" title="pkg/scheduler/framework/runtime/framework.go">RunScorePlugins <span>framework.go L1163–1207 ↗</span></a>
+            <a href="https://github.com/kubernetes/kubernetes/blob/93248f9ae092f571eb870b7664c534bfc7d00f03/pkg/scheduler/framework/runtime/framework.go#L1212-L1238" title="pkg/scheduler/framework/runtime/framework.go">weightedScore → TotalScore <span>framework.go L1212–1238 ↗</span></a>
+          </li>
+          <li>
+            <b>无候选时的分支</b>
+            <p>PostFilter 提供一次为后续调度创造条件的机会。默认抢占入口以 Pod 为单位，队列层的整组决策另行处理。</p>
+            <a href="https://github.com/kubernetes/kubernetes/blob/93248f9ae092f571eb870b7664c534bfc7d00f03/pkg/scheduler/schedule_one.go#L176-L189" title="pkg/scheduler/schedule_one.go">RunPostFilterPlugins <span>schedule_one.go L176–189 ↗</span></a>
+            <a href="https://github.com/kubernetes/kubernetes/blob/93248f9ae092f571eb870b7664c534bfc7d00f03/pkg/scheduler/framework/plugins/defaultpreemption/default_preemption.go#L132-L143" title="pkg/scheduler/framework/plugins/defaultpreemption/default_preemption.go">DefaultPreemption.PostFilter <span>default_preemption.go L132–143 ↗</span></a>
+          </li>
+        </ol>
+      </article>
+      <article class="atlas-detail" id="gang">
+        <div class="path-summary">
+          <h3>扩展 Permit，<span>让两个 Pod 在绑定前会合</span></h3>
+          <p>推演一个最小成组调度插件。按作业 UID 和尝试轮次维护组状态，用 Pod UID 去重，并按完成索引核对成员。一个索引的重试不能充当第二个成员。</p>
+          <p>选好节点后，调度器先把假定分配写入缓存。插件在 Reserve 记录索引与候选节点。第一个成员在 Permit 返回 Wait，第二个有效成员满足组条件时，放行已等待者并让当前成员通过。</p>
+          <p>跨 Pod 状态应由插件协调。要处理成员登记与进入等待表之间的竞态，并对取消、超时、进程重启做清理与重建。调度周期内只作决定，阻塞等待留给绑定周期。</p>
+          <div class="checkpoint"><b>排查依据</b><p>默认插件集没有这个双成员约定。要在调度器二进制注册自定义插件工厂，再在对应 profile 启用扩展点，并让 Pod 的 schedulerName 匹配。</p></div>
+        </div>
+        <ol class="source-list">
+          <li>
+            <b>注册和启用</b>
+            <p>内建注册表与外部工厂合并。默认启用列表是另一层配置，显式注册工厂才有实现可供选择。</p>
+            <a href="https://github.com/kubernetes/kubernetes/blob/93248f9ae092f571eb870b7664c534bfc7d00f03/cmd/kube-scheduler/app/server.go#L407-L413" title="cmd/kube-scheduler/app/server.go">WithPlugin <span>server.go L407–413 ↗</span></a>
+            <a href="https://github.com/kubernetes/kubernetes/blob/93248f9ae092f571eb870b7664c534bfc7d00f03/pkg/scheduler/scheduler.go#L302-L305" title="pkg/scheduler/scheduler.go">registry.Merge <span>scheduler.go L302–305 ↗</span></a>
+            <a href="https://github.com/kubernetes/kubernetes/blob/93248f9ae092f571eb870b7664c534bfc7d00f03/pkg/scheduler/apis/config/v1/default_plugins.go#L30-L57" title="pkg/scheduler/apis/config/v1/default_plugins.go">getDefaultPlugins <span>default_plugins.go L30–57 ↗</span></a>
+          </li>
+          <li>
+            <b>缓存假定与插件预留</b>
+            <p>假定 Pod 副本带目标节点，进入调度缓存。随后逐个运行 Reserve，失败会立刻触发清理。</p>
+            <a href="https://github.com/kubernetes/kubernetes/blob/93248f9ae092f571eb870b7664c534bfc7d00f03/pkg/scheduler/schedule_one.go#L967-L977" title="pkg/scheduler/schedule_one.go">assume → Cache.AssumePod <span>schedule_one.go L967–977 ↗</span></a>
+            <a href="https://github.com/kubernetes/kubernetes/blob/93248f9ae092f571eb870b7664c534bfc7d00f03/pkg/scheduler/schedule_one.go#L208-L226" title="pkg/scheduler/schedule_one.go">schedulingCycle <span>schedule_one.go L208–226 ↗</span></a>
+            <a href="https://github.com/kubernetes/kubernetes/blob/93248f9ae092f571eb870b7664c534bfc7d00f03/pkg/scheduler/framework/runtime/framework.go#L1465-L1483" title="pkg/scheduler/framework/runtime/framework.go">RunReservePluginsReserve <span>framework.go L1465–1483 ↗</span></a>
+          </li>
+          <li>
+            <b>允许、拒绝或限时等待</b>
+            <p>记录请求等待的插件和时限。没有插件拒绝且有人要等时，才建立 waitingPod。</p>
+            <a href="https://github.com/kubernetes/kubernetes/blob/93248f9ae092f571eb870b7664c534bfc7d00f03/pkg/scheduler/framework/runtime/framework.go#L1551-L1584" title="pkg/scheduler/framework/runtime/framework.go">RunPermitPlugins <span>framework.go L1551–1584 ↗</span></a>
+            <a href="https://github.com/kubernetes/kubernetes/blob/93248f9ae092f571eb870b7664c534bfc7d00f03/pkg/scheduler/framework/runtime/waiting_pods_map.go#L84-L108" title="pkg/scheduler/framework/runtime/waiting_pods_map.go">newWaitingPod <span>waiting_pods_map.go L84–108 ↗</span></a>
+          </li>
+          <li>
+            <b>绑定阶段再等待</b>
+            <p>等待按 Pod UID 查表。所有待决插件都 Allow 才成功，某一个 Reject 即可结束本次等待。</p>
+            <a href="https://github.com/kubernetes/kubernetes/blob/93248f9ae092f571eb870b7664c534bfc7d00f03/pkg/scheduler/schedule_one.go#L310-L342" title="pkg/scheduler/schedule_one.go">bindingCycle <span>schedule_one.go L310–342 ↗</span></a>
+            <a href="https://github.com/kubernetes/kubernetes/blob/93248f9ae092f571eb870b7664c534bfc7d00f03/pkg/scheduler/framework/runtime/framework.go#L1602-L1625" title="pkg/scheduler/framework/runtime/framework.go">WaitOnPermit <span>framework.go L1602–1625 ↗</span></a>
+            <a href="https://github.com/kubernetes/kubernetes/blob/93248f9ae092f571eb870b7664c534bfc7d00f03/pkg/scheduler/framework/runtime/waiting_pods_map.go#L131-L165" title="pkg/scheduler/framework/runtime/waiting_pods_map.go">Allow / Reject <span>waiting_pods_map.go L131–165 ↗</span></a>
+          </li>
+        </ol>
+      </article>
+      <article class="atlas-detail" id="rollback">
+        <div class="path-summary">
+          <h3>超时怎么回滚？放行后谁负责故障？</h3>
+          <p>第二个 Pod 始终放不下时，等待者超时会被拒绝。框架逆序通知 Reserve 插件清理，调度器再撤销缓存中的假定分配。插件必须能重复清理，也要容忍自身还没执行 Reserve。</p>
+          <p>成员都通过 Permit 后，各 Pod 仍分别绑定。若其中一个已绑定、另一个失败，单次 Unreserve 无法撤回已成功的绑定。作业控制器需要按轮次处理残留成员和重试。</p>
+          <div class="checkpoint"><b>排查依据</b><p>按 Pod UID 区分调度缓存与 API 上的 spec.nodeName。队列占用、插件预留和节点设备分配各有生命周期，需要分别核对是否释放。</p></div>
+        </div>
+        <ol class="source-list">
+          <li>
+            <b>同步拒绝与异步失败</b>
+            <p>Permit 立即拒绝时在调度周期处理。等待超时或绑定出错时，由绑定周期的错误处理函数撤销预留和缓存。</p>
+            <a href="https://github.com/kubernetes/kubernetes/blob/93248f9ae092f571eb870b7664c534bfc7d00f03/pkg/scheduler/schedule_one.go#L242-L249" title="pkg/scheduler/schedule_one.go">RunPermitPlugins → ForgetPod <span>schedule_one.go L242–249 ↗</span></a>
+            <a href="https://github.com/kubernetes/kubernetes/blob/93248f9ae092f571eb870b7664c534bfc7d00f03/pkg/scheduler/schedule_one.go#L365-L383" title="pkg/scheduler/schedule_one.go">handleBindingCycleError <span>schedule_one.go L365–383 ↗</span></a>
+          </li>
+          <li>
+            <b>逆序、幂等清理</b>
+            <p>遍历整个 Reserve 插件列表。使用 Pod UID、轮次和预留记录比对，避免迟到回调删除新一轮的成员。</p>
+            <a href="https://github.com/kubernetes/kubernetes/blob/93248f9ae092f571eb870b7664c534bfc7d00f03/pkg/scheduler/framework/interface.go#L425-L437" title="pkg/scheduler/framework/interface.go">ReservePlugin <span>interface.go L425–437 ↗</span></a>
+            <a href="https://github.com/kubernetes/kubernetes/blob/93248f9ae092f571eb870b7664c534bfc7d00f03/pkg/scheduler/framework/runtime/framework.go#L1498-L1520" title="pkg/scheduler/framework/runtime/framework.go">RunReservePluginsUnreserve <span>framework.go L1498–1520 ↗</span></a>
+          </li>
+          <li>
+            <b>成功时提交绑定</b>
+            <p>DefaultBinder 构造带 UID 的 Binding。API 端检查已有绑定和调度门，再更新 Pod 的节点字段。</p>
+            <a href="https://github.com/kubernetes/kubernetes/blob/93248f9ae092f571eb870b7664c534bfc7d00f03/pkg/scheduler/framework/plugins/defaultbinder/default_binder.go#L52-L75" title="pkg/scheduler/framework/plugins/defaultbinder/default_binder.go">DefaultBinder.Bind <span>default_binder.go L52–75 ↗</span></a>
+            <a href="https://github.com/kubernetes/kubernetes/blob/93248f9ae092f571eb870b7664c534bfc7d00f03/pkg/registry/core/pod/storage/storage.go#L211-L243" title="pkg/registry/core/pod/storage/storage.go">BindingREST.setPodNodeAndMetadata <span>storage.go L211–243 ↗</span></a>
+          </li>
+        </ol>
+      </article>
+    </section>
+    <section id="kubelet" aria-labelledby="kubelet-title">
+      <span class="source-kicker">03　/　Topology Manager → CRI</span>
+      <h2 id="kubelet-title">已经写入目标节点，为什么 4 张卡仍分不出来？</h2>
+      <p class="scope">把 A02 的可用量补到 4 张。调度器看到它能接下一个 Pod，但其中两张在 NUMA 0，另两张在 NUMA 1。以下采用 Linux、传统设备插件、container 作用域和 single-numa-node 策略。其余资源能满足单 NUMA 要求。</p>
+      <article class="atlas-detail">
+        <div class="path-summary">
+          <h3>从 GPU 数量回到具体设备</h3>
+          <p>在节点上，设备管理器按 NUMA 掩码枚举可选设备。A02 的单节点掩码各只有两张卡，必须同时覆盖两个 NUMA 节点才能凑齐 4 张。严格策略筛掉跨 NUMA 候选后，找不到可接受的亲和性。</p>
+          <p>此时可能看到 <code>TopologyAffinityError</code>。若设备没有上报拓扑，设备管理器可能只给出无偏好提示，不能据此推断卡间距离。CPU、内存和其他设备的提示也要一起检查。</p>
+          <p>若把 4 卡容器拆成两个 2 卡容器，container 作用域可分别决策。改成 pod 作用域时要重新核算整个 Pod 的需求。拆分也会改变进程启动和设备可见性。</p>
+          <div class="checkpoint"><b>排查依据</b><p>若目标必须单 NUMA，优先在选节点时引入可靠的分区余量信息，再由 kubelet 最终确认。即便 NUMA 一致，NVLink 互联与 GPU 到网卡的亲和性仍需单独验证。</p></div>
+        </div>
+        <ol class="source-list">
+          <li>
+            <b>节点本地准入</b>
+            <p>处理新增 Pod 时先检查资源。按顺序运行准入处理器，任一拒绝都能使这次节点准入失败。</p>
+            <a href="https://github.com/kubernetes/kubernetes/blob/93248f9ae092f571eb870b7664c534bfc7d00f03/pkg/kubelet/kubelet.go#L2674-L2686" title="pkg/kubelet/kubelet.go">HandlePodAdditions <span>kubelet.go L2674–2686 ↗</span></a>
+            <a href="https://github.com/kubernetes/kubernetes/blob/93248f9ae092f571eb870b7664c534bfc7d00f03/pkg/kubelet/allocation/allocation_manager.go#L694-L707" title="pkg/kubelet/allocation/allocation_manager.go">canAdmitPod <span>allocation_manager.go L694–707 ↗</span></a>
+            <a href="https://github.com/kubernetes/kubernetes/blob/93248f9ae092f571eb870b7664c534bfc7d00f03/pkg/kubelet/kubelet.go#L2394-L2403" title="pkg/kubelet/kubelet.go">rejectPod <span>kubelet.go L2394–2403 ↗</span></a>
+          </li>
+          <li>
+            <b>接入拓扑管理器</b>
+            <p>Linux 容器管理器将设备、CPU、内存管理器注册为提示来源。Topology Manager 按选定作用域处理准入。</p>
+            <a href="https://github.com/kubernetes/kubernetes/blob/93248f9ae092f571eb870b7664c534bfc7d00f03/pkg/kubelet/cm/container_manager_linux.go#L295-L354" title="pkg/kubelet/cm/container_manager_linux.go">AddHintProvider <span>container_manager_linux.go L295–354 ↗</span></a>
+            <a href="https://github.com/kubernetes/kubernetes/blob/93248f9ae092f571eb870b7664c534bfc7d00f03/pkg/kubelet/cm/container_manager_linux.go#L747-L749" title="pkg/kubelet/cm/container_manager_linux.go">GetAllocateResourcesPodAdmitHandler <span>container_manager_linux.go L747–749 ↗</span></a>
+            <a href="https://github.com/kubernetes/kubernetes/blob/93248f9ae092f571eb870b7664c534bfc7d00f03/pkg/kubelet/cm/topologymanager/topology_manager.go#L224-L233" title="pkg/kubelet/cm/topologymanager/topology_manager.go">manager.Admit <span>topology_manager.go L224–233 ↗</span></a>
+          </li>
+          <li>
+            <b>每类设备给出候选</b>
+            <p>读取设备拓扑和空闲集合，遍历 NUMA 掩码。先计算最小亲和范围，再检查当前设备能否满足请求。</p>
+            <a href="https://github.com/kubernetes/kubernetes/blob/93248f9ae092f571eb870b7664c534bfc7d00f03/pkg/kubelet/cm/devicemanager/topology_hints.go#L33-L80" title="pkg/kubelet/cm/devicemanager/topology_hints.go">GetTopologyHints <span>topology_hints.go L33–80 ↗</span></a>
+            <a href="https://github.com/kubernetes/kubernetes/blob/93248f9ae092f571eb870b7664c534bfc7d00f03/pkg/kubelet/cm/devicemanager/topology_hints.go#L148-L212" title="pkg/kubelet/cm/devicemanager/topology_hints.go">generateDeviceTopologyHints <span>topology_hints.go L148–212 ↗</span></a>
+          </li>
+          <li>
+            <b>合并提示后才分配</b>
+            <p>按容器聚合各管理器提示。严格策略保留首选的单 NUMA 提示或无偏好提示，合并后决定是否接受。</p>
+            <a href="https://github.com/kubernetes/kubernetes/blob/93248f9ae092f571eb870b7664c534bfc7d00f03/pkg/kubelet/cm/topologymanager/scope_container.go#L76-L92" title="pkg/kubelet/cm/topologymanager/scope_container.go">calculateAffinity <span>scope_container.go L76–92 ↗</span></a>
+            <a href="https://github.com/kubernetes/kubernetes/blob/93248f9ae092f571eb870b7664c534bfc7d00f03/pkg/kubelet/cm/topologymanager/policy_single_numa_node.go#L39-L74" title="pkg/kubelet/cm/topologymanager/policy_single_numa_node.go">singleNumaNodePolicy.Merge <span>policy_single_numa_node.go L39–74 ↗</span></a>
+            <a href="https://github.com/kubernetes/kubernetes/blob/93248f9ae092f571eb870b7664c534bfc7d00f03/pkg/kubelet/cm/topologymanager/scope_container.go#L47-L66" title="pkg/kubelet/cm/topologymanager/scope_container.go">containerScope.Admit <span>scope_container.go L47–66 ↗</span></a>
+          </li>
+        </ol>
+      </article>
+      <article class="atlas-detail" id="cri">
+        <div class="path-summary">
+          <h3>从沙箱到训练进程，逐次确认</h3>
+          <p>现在让 A02 的 4 张空卡都位于 NUMA 0。节点接受 Pod 后，沿一次首次启动路径，先看 kubelet 向运行时发出的 RunPodSandbox 请求。RuntimeClass 可影响选择的运行时处理器。</p>
+          <p>若沙箱创建失败，从运行时返回的错误分辨网络配置、运行时处理器等问题。沙箱成功后再查镜像是否就绪、容器配置和设备注入，以及 CreateContainer、StartContainer 各自的返回值。</p>
+          <p>两个容器都启动后，仍需在训练入口核对节点序号、每节点进程数、同一轮 rendezvous 地址和进程组初始化。这个示例规定 <code>rank = 4 × index + local_rank</code>，得到 0–3 和 4–7。</p>
+          <div class="checkpoint"><b>排查依据</b><p>按 Job UID、Pod UID、节点、sandbox ID、container ID、训练轮次关联事件。最后核对同轮 8 个不同 rank 完成首次集合通信，再看首个训练步。</p></div>
+        </div>
+        <ol class="source-list">
+          <li>
+            <b>进入运行时同步</b>
+            <p>kubelet 将 Pod 状态交给运行时管理器。创建新沙箱失败会中断这次启动，已有可用沙箱时可走其他分支。</p>
+            <a href="https://github.com/kubernetes/kubernetes/blob/93248f9ae092f571eb870b7664c534bfc7d00f03/pkg/kubelet/kubelet.go#L2089-L2094" title="pkg/kubelet/kubelet.go">Kubelet.SyncPod <span>kubelet.go L2089–2094 ↗</span></a>
+            <a href="https://github.com/kubernetes/kubernetes/blob/93248f9ae092f571eb870b7664c534bfc7d00f03/pkg/kubelet/kuberuntime/kuberuntime_manager.go#L1328-L1342" title="pkg/kubelet/kuberuntime/kuberuntime_manager.go">createPodSandbox <span>kuberuntime_manager.go L1328–1342 ↗</span></a>
+          </li>
+          <li>
+            <b>创建 Pod 沙箱</b>
+            <p>用 RuntimeClass 查运行时处理器，携带沙箱配置和处理器名通过 CRI 客户端发出请求。</p>
+            <a href="https://github.com/kubernetes/kubernetes/blob/93248f9ae092f571eb870b7664c534bfc7d00f03/pkg/kubelet/kuberuntime/kuberuntime_sandbox.go#L56-L75" title="pkg/kubelet/kuberuntime/kuberuntime_sandbox.go">RunPodSandbox <span>kuberuntime_sandbox.go L56–75 ↗</span></a>
+            <a href="https://github.com/kubernetes/kubernetes/blob/93248f9ae092f571eb870b7664c534bfc7d00f03/staging/src/k8s.io/cri-client/pkg/remote_runtime.go#L204-L221" title="staging/src/k8s.io/cri-client/pkg/remote_runtime.go">RunPodSandboxRequest <span>remote_runtime.go L204–221 ↗</span></a>
+          </li>
+          <li>
+            <b>启动容器</b>
+            <p>先确保镜像可用，再生成容器配置，创建容器得到 ID，调用启动接口。创建成功也可能遇到启动错误。</p>
+            <a href="https://github.com/kubernetes/kubernetes/blob/93248f9ae092f571eb870b7664c534bfc7d00f03/pkg/kubelet/kuberuntime/kuberuntime_container.go#L210-L219" title="pkg/kubelet/kuberuntime/kuberuntime_container.go">EnsureImageExists <span>kuberuntime_container.go L210–219 ↗</span></a>
+            <a href="https://github.com/kubernetes/kubernetes/blob/93248f9ae092f571eb870b7664c534bfc7d00f03/pkg/kubelet/kuberuntime/kuberuntime_container.go#L269-L297" title="pkg/kubelet/kuberuntime/kuberuntime_container.go">CreateContainer → StartContainer <span>kuberuntime_container.go L269–297 ↗</span></a>
+          </li>
+          <li>
+            <b>核对协议边界</b>
+            <p>在 CRI 客户端核对两个请求的参数。服务接口由 protobuf 定义，训练进程组的状态在这些 RPC 之外。</p>
+            <a href="https://github.com/kubernetes/kubernetes/blob/93248f9ae092f571eb870b7664c534bfc7d00f03/staging/src/k8s.io/cri-client/pkg/remote_runtime.go#L331-L372" title="staging/src/k8s.io/cri-client/pkg/remote_runtime.go">createContainerV1 / StartContainer <span>remote_runtime.go L331–372 ↗</span></a>
+            <a href="https://github.com/kubernetes/kubernetes/blob/93248f9ae092f571eb870b7664c534bfc7d00f03/staging/src/k8s.io/cri-api/pkg/apis/runtime/v1/api.proto#L24-L55" title="staging/src/k8s.io/cri-api/pkg/apis/runtime/v1/api.proto">RuntimeService <span>api.proto L24–55 ↗</span></a>
+          </li>
+        </ol>
+      </article>
+    </section>
+    <section id="scale" aria-labelledby="scale-title">
+      <h2 id="scale-title">从 2 台扩到 4 台，需要一起改什么？</h2>
+      <p class="scope">若下一轮实验改为 16 个 rank，每台仍跑 4 个进程，先把这批作业的约束改成一致的 4 个成员。正在运行的固定进程组不会因为新增两个 Pod 就自动接纳新 rank。</p>
+      <div class="decisions">
+        <article>
+          <span class="source-kicker">作业与队列</span>
+          <h3>按整组核算 16 GPU、64 CPU</h3>
+          <p>新作业的并行度和完成数都设为 4，连同内存和设备需求重算 PodSet。先在同一个目标域找出四台候选机，评估是否值得等待、让出低优先级资源或整组换域。</p>
+          <a href="cluster.html#scheduling">回到多机调度演练 ↗</a>
+        </article>
+        <article>
+          <span class="source-kicker">调度与节点</span>
+          <h3>四个不同索引都可落位</h3>
+          <p>同步调整插件人数门槛。验证两种失败时序，包括第四个成员始终找不到节点，以及前三个绑定后最后一个被节点拒绝。检查等待表、队列配额和存活容器是否按预期收敛。</p>
+          <a href="cluster.html#runtime">回到节点运行时 ↗</a>
+        </article>
+        <article>
+          <span class="source-kicker">训练程序</span>
+          <h3>用新一轮身份重建进程组</h3>
+          <p>核对 0–15 的 rank 映射。若从旧任务续训，再核对并行组、优化器状态重分片、采样位置和每步有效目标数。弹性扩缩还需要训练框架支持成员变化及恢复。</p>
+          <a href="sources.html?framework=megatron#checkpoint">对读训练状态恢复 ↗</a>
+        </article>
+      </div>
+    </section>
+    <section id="versions" aria-labelledby="versions-title">
+      <h2 id="versions-title">版本与阅读范围</h2>
+      <p class="scope">源码行号固定在同一提交。官方概念文档和 Kueue 指南可能持续更新。核对实际集群时，还要检查调度器 profile、特性开关、设备插件与 kubelet 策略。</p>
+      <ul class="reference">
+        <li><a href="https://github.com/kubernetes/kubernetes/tree/93248f9ae092f571eb870b7664c534bfc7d00f03">kubernetes/kubernetes · v1.34.1 · 93248f9 ↗</a><a href="https://kubernetes.io/docs/reference/access-authn-authz/admission-controllers/">API 准入</a><a href="https://kubernetes.io/docs/concepts/workloads/controllers/job/">Indexed Job</a></li>
+        <li><a href="https://kubernetes.io/docs/concepts/scheduling-eviction/scheduling-framework/">Kubernetes · Scheduling Framework ↗</a><a href="https://kueue.sigs.k8s.io/docs/concepts/workload/">Kueue Workload</a><a href="https://kueue.sigs.k8s.io/docs/concepts/admission_check/">Admission Checks</a></li>
+        <li><a href="https://kubernetes.io/docs/tasks/administer-cluster/topology-manager/">Kubernetes · Topology Manager ↗</a><a href="https://kubernetes.io/docs/concepts/extend-kubernetes/compute-storage-net/device-plugins/">设备插件</a><a href="https://kubernetes.io/docs/concepts/containers/cri/">CRI</a></li>
+      </ul>
+    </section>
+    <footer>
+      <a href="https://yunhe12x.github.io/haokun12x.github.io/#training">← 周涵韬的工程作品</a>
+      <a href="cluster.html#scheduling">集群调度</a>
+      <a href="cluster.html#runtime">节点运行时</a>
+      <a href="#top">回到顶部 ↑</a>
+    </footer>
+  </main>
+</body>
+</html>

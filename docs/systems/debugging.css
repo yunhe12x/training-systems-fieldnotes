@@ -1,0 +1,50 @@
+.lab-book>header { padding:clamp(32px,5vw,65px) 0 34px }
+.lab-book aside { --c:var(--accent) }
+.lab-book h1 { font-size:clamp(32px,4vw,54px); line-height:1.35; margin:14px 0 }
+.lab-book .deep-lead { font-size:18px; text-wrap:pretty; max-width:46em }
+.lab-book a { text-decoration:none }
+.lab-book a:hover { text-decoration:underline }
+.dossiers { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:18px }
+.dossiers article { position:relative; isolation:isolate; display:flex; flex-direction:column; background:linear-gradient(145deg,#101b28,#0a1018); border:1px solid var(--line-strong); border-radius:13px; box-shadow:var(--specular); padding:clamp(19px,2.3vw,32px); transition:border-color .2s }
+.dossiers article:hover { border-color:var(--c) }
+.dossiers .title,.lab-book footer,.jumps { display:flex; flex-wrap:wrap; align-items:center; gap:9px 18px; justify-content:space-between; font-size:15px }
+.title b { color:var(--c); font:600 14px/1.45 var(--mono) }
+.title span { font-size:13px; color:var(--sub) }
+.dossiers h2 { font-size:clamp(21px,1.85vw,28px); margin:18px 0 20px; line-height:1.5; text-wrap:pretty }
+.dossiers h2 a { color:var(--ink) }
+.dossiers h2 a:hover { color:var(--c); text-decoration:none }
+.dossiers h2 a:after { content:''; position:absolute; inset:0; z-index:1; border-radius:13px }
+.dossiers h2 a:focus-visible:after { outline:2px solid var(--c) }
+.dossiers svg { width:100%; display:block; height:auto; color:var(--c); background:radial-gradient(#223748 0.75px, transparent 1px) 0 0/14px 14px; border-block:1px solid var(--line); padding:12px 0 }
+.dossiers text { font:13px var(--mono); fill:#c3d2de }
+.dossiers p { font-size:15px; color:var(--sub); margin:18px 0; line-height:1.85 }
+.jumps { justify-content:flex-start; margin-top:auto; gap:6px clamp(10px,1.4vw,21px) }
+.jumps a { position:relative; color:var(--c); font-size:14px; padding:6px 0; z-index:2 }
+.jumps a:after { content:' ↗'; font-size:12px }
+.lab-book h2:not(.dossiers h2) { margin-top:10px }
+.lab-book ol { list-style:none; counter-reset:position; padding:0; margin:24px 0 }
+.lab-book li { display:grid; grid-template-columns:.85fr 1.55fr; gap:15px 34px; border-top:1px solid var(--line-strong); padding:22px 0; counter-increment:position }
+.lab-book li b:before { content:'0'counter(position); color:var(--gold); font:600 14px var(--mono); padding-right:17px }
+.lab-book li p { margin:0; color:var(--sub) }
+.lab-book .meta { color:var(--sub); font-size:14px }
+.lab-book footer { margin-top:21px }
+@media(max-width:900px) {
+ .dossiers { grid-template-columns:minmax(0,1fr) }
+ .dossiers svg { max-height:150px }
+ .lab-book li { grid-template-columns:1fr; gap:6px }
+}
+@media(max-width:600px) {
+ .deep-bar > div { gap:6px; padding-block:10px }
+ .deep-bar nav { width:100%; justify-content:space-between; gap:4px }
+ .deep-bar nav a { font-size:12px }
+ .lab-book .eyebrow { font-size:11px; letter-spacing:.06em }
+ .lab-book h1 { font-size:clamp(24px,6.5vw,36px) }
+ .lab-book .deep-lead { font-size:16px }
+ .dossiers h2 { font-size:clamp(17px,4.9vw,23px) }
+ .dossiers article { padding:18px 15px }
+ .jumps a { font-size:13px }
+ .dossiers .title { gap:5px 10px }
+ .title b { font-size:13px }
+ .title span { font-size:12px }
+ .lab-book li b:before { padding-right:8px }
+}

@@ -4,52 +4,54 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#060a0f">
-  <meta name="description" content="千卡训练平台的全链路项目案例。NV／PPU 异构训练、DeepSpeed 对照、算子精度、PB 级数据与推测解码。">
-  <title>千卡训练平台工程案例 · Cluster Notes</title>
+  <meta name="description" content="千卡训练平台的全链路项目案例。NV／PPU 异构训练、DeepSpeed 对照、算子精度、PB 级数据、预训练与中训练。">
+  <title>千卡训练平台工程案例 · 训练框架</title>
   <link rel="icon" href="../assets/logo.svg">
   <link rel="stylesheet" href="../assets/deep-dive.css">
   <script defer src="../assets/platform.js"></script>
 </head>
 <body>
   <header class="deep-bar"><div>
-    <a class="deep-brand" href="../index.html"><img src="../assets/logo.svg" alt="" width="28" height="28">Cluster Notes</a>
-    <nav aria-label="主导航"><a href="../index.html#architecture">并行分组</a><a href="#chapters">技术专题</a><a href="../index.html#notes">排障手记</a></nav>
+    <a class="deep-brand" href="../index.html"><img src="../assets/logo.svg" alt="" width="28" height="28">训练框架</a>
+    <nav aria-label="主导航"><a href="https://yunhe12x.github.io/haokun12x.github.io/#training">个人主页 ↖</a><a href="../index.html#architecture">并行分组</a><a href="#chapters">技术专题</a><a href="../index.html#notes">排障手记</a></nav>
   </div></header>
   <main class="deep-wrap">
     <section class="deep-hero">
-      <p class="eyebrow">TRAINING PLATFORM / FULL-STACK ENGINEERING CASE</p>
-      <h1>千卡训练平台工程案例</h1>
-      <p class="deep-lead">面向预训练、领域继续训练与在线后训练的一体化千卡工程平台。工作贯穿 NV 与 PPU 异构设备接入、两级分层张量通信、全栈算子精度门禁、PB 级多层存储数据面，以及部署到在线采样与推理端的草稿模型与推测解码。</p>
-      <div class="spec-strip" aria-label="平台技术规格概览">
-        <div><small>COMPUTE TOPOLOGY</small><strong>1,024 GPUs · 4D Mesh</strong><span>TP × CP × PP × DP 异构映射</span></div>
-        <div><small>INTERCONNECT</small><strong>NVLink / PPU + RDMA</strong><span>分层 ReduceScatter · 控制面信封</span></div>
-        <div><small>DATA PLANE</small><strong>PB-Scale 4-Tier I/O</strong><span>S3 → Lustre → NVMe → Pinned RAM</span></div>
-        <div><small>NUMERICAL GATE</small><strong>FP64 / BF16 / FP8</strong><span>单算子二分 → 500 步双轨回归</span></div>
+      <p class="eyebrow">PRE-TRAINING & MID-TRAINING / ENGINEERING CASE</p>
+      <h1>千卡训练慢了，先查哪台机器？</h1>
+      <p class="deep-lead">我负责搭建预训练与中训练框架，参与千卡异构平台的设备接入、跨设备张量通信、算子精度适配和 PB 级数据供给。扩长上下文后，一张卡在等数据，其他卡会把时间记在集合通信上。要分清两者，先对齐同一个训练步。</p>
+      <p><a href="#incident-cases">先看一次慢步 →</a>　<a href="cluster.html">作业还没开始 →</a>　<a href="training-101.html">训练公式与案例 →</a>　<a href="sources.html">三套框架源码 →</a>　<a href="../index.html#algorithms">算法与系统选型 →</a></p>
+      <p class="dim">下面用一套参考配置沿样本进入、跨卡同步、参数更新和断点恢复逐项排查。设备配比、内核细节和内部日志未公开，参考配置与案例数字不能用于还原团队测速。</p>
+      <div class="spec-strip" aria-label="排查顺序与对照实验">
+        <div><small>01 / INPUT</small><strong>数据到齐了吗？</strong><span>固定样本序列，对照冷缓存和设备常驻输入</span></div>
+        <div><small>02 / SYNC</small><strong>谁最后进入归约？</strong><span>按通信组、微批和序号对齐各卡时间线</span></div>
+        <div><small>03 / UPDATE</small><strong>优化目标变了吗？</strong><span>核对有效标签、梯度与一次参数更新</span></div>
+        <div><small>04 / RESTART</small><strong>下一条样本是谁？</strong><span>核对权重、优化器与实际消费位置</span></div>
       </div>
     </section>
 
     <section aria-labelledby="results-heading">
-      <h2 id="results-heading">项目核心结果与公开口径</h2>
+      <h2 id="results-heading">团队项目结果</h2>
       <div class="proof-grid">
         <div>
           <div class="main-stat">NV</div>
           <h3>全 NV 同构对照快于 DeepSpeed 基线</h3>
-          <p>在同一全 NV 物理拓扑与锁定有效 token 口径下，通过反向梯度桶重排、ZeRO-3 参数预取驻留、TP-Sharded PP 切片传输与静态零拷贝缓冲池，端到端有效吞吐优于调优后的 DeepSpeed 基线。</p>
+          <p>团队在全 NV 集群上的优化方案快于 DeepSpeed 基线。具体加速倍数与分项收益未公开。下文分别设计桶大小、参数预取和缓冲复用的对照，说明如何区分收益来源。</p>
         </div>
         <div>
           <div class="main-stat">82%</div>
           <h3>NV／PPU 混训 · 理论性能上限占比</h3>
-          <p>在 NV 与 PPU 共同参与的混合训练步中，通过两级分层梯度归约、跨后端 RDMA 内存排序契约与按实测算力配平的非均匀 PP 切层，达到固定混合布局理论性能上限的 82%。</p>
+          <p>团队完成了 NV／PPU 混合训练，项目记录的结果为理论性能上限的 82%。复核这类数字需要硬件配比、并行布局、理论分母和实测窗口。这里用独立的时间模型解释其中一种计算方法。</p>
         </div>
       </div>
-      <p class="dim">注：公开文档遵循信息边界，隐去内部集群标识、未公开硬件配比与专有日志；下文各专题完整呈现可复现的架构设计、通信协议字段、显存与带宽核算公式及上线验收门禁。</p>
+      <p class="dim">示例把固定布局的理想关键路径耗时除以单步耗时。它与算力峰值利用率（MFU）回答不同问题。<a href="fabric.html#efficiency">改变等待时间，看示例效率如何变化 →</a></p>
     </section>
 
     <section aria-labelledby="arch-heading">
-      <h2 id="arch-heading">平台四层全链路参考架构</h2>
-      <p>整套平台将「数据面」「并行与异构运行时」「全栈精度与版本门禁」「在线生成与评测闭环」收口在统一契约下，任何单层升级都不会静默破坏上下游状态一致性。</p>
+      <h2 id="arch-heading">同一批样本，哪些状态要一起保存？</h2>
+      <p>例如 4K 文本预训练切到 32K 多文档中训练。固定数据快照和随机种子，给每条逻辑样本编号。沿下图核对它在打包时是否越过文档边界、参与了哪次梯度归约，以及中断恢复后会不会被重复计算。</p>
       <figure class="diagram-plate">
-        <svg viewBox="0 0 960 310" role="img" aria-label="千卡训练平台四层全链路架构图，展示 PB 级数据面、异构训练运行时、精度版本门禁与推测解码生成闭环">
+        <svg viewBox="0 0 960 310" role="img" aria-label="千卡训练平台四层全链路架构图，展示 PB 级数据面、异构训练运行时、检查点与回归评测路径">
           <defs>
             <marker id="arr-mint" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
               <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#52dfc0"/>
@@ -93,7 +95,7 @@
           <!-- Layer 3: State & Checkpoint -->
           <rect x="544" y="20" width="184" height="220" rx="10" fill="#0d1621" stroke="#2c4456" stroke-width="1.2"/>
           <text x="558" y="44" fill="#d9b372" font-family="monospace" font-size="11" font-weight="700">03 / ATOMIC STATE</text>
-          <text x="558" y="64" fill="#eef4fa" font-family="sans-serif" font-size="14" font-weight="700">原子快照与发布</text>
+          <text x="558" y="64" fill="#eef4fa" font-family="sans-serif" font-size="14" font-weight="700">原子快照与回归评测</text>
           <rect x="558" y="78" width="156" height="34" rx="6" fill="#081018" stroke="#233746"/>
           <text x="568" y="99" fill="#a8c3d6" font-family="monospace" font-size="11">DCP 重分片 + RNG</text>
           <rect x="558" y="120" width="156" height="34" rx="6" fill="#081018" stroke="#233746"/>
@@ -102,22 +104,22 @@
           <text x="568" y="183" fill="#a8c3d6" font-family="monospace" font-size="11">两阶段 Staging 发布</text>
           <text x="558" y="222" fill="#7aa8f8" font-family="monospace" font-size="10.5">Pinned Copy-on-Write</text>
 
-          <!-- Layer 4: Generation & Speculative -->
+          <!-- Layer 4: Regression & curriculum -->
           <rect x="764" y="20" width="180" height="220" rx="10" fill="#131322" stroke="#534678" stroke-width="1.3"/>
-          <text x="778" y="44" fill="#b898fa" font-family="monospace" font-size="11" font-weight="700">04 / GENERATION</text>
-          <text x="778" y="64" fill="#eef4fa" font-family="sans-serif" font-size="14" font-weight="700">推测解码与在线 RL</text>
+          <text x="778" y="44" fill="#b898fa" font-family="monospace" font-size="11" font-weight="700">04 / EVALUATION</text>
+          <text x="778" y="64" fill="#eef4fa" font-family="sans-serif" font-size="14" font-weight="700">领域与长度回归</text>
           <rect x="778" y="78" width="152" height="34" rx="6" fill="#0b0c16" stroke="#423760"/>
-          <text x="788" y="99" fill="#d3c2f7" font-family="monospace" font-size="11">EAGLE-3 / MTP 草稿</text>
+          <text x="788" y="99" fill="#d3c2f7" font-family="monospace" font-size="11">通用与领域损失</text>
           <rect x="778" y="120" width="152" height="34" rx="6" fill="#0b0c16" stroke="#423760"/>
-          <text x="788" y="141" fill="#d3c2f7" font-family="monospace" font-size="11">目标验证 · KV 回滚</text>
+          <text x="788" y="141" fill="#d3c2f7" font-family="monospace" font-size="11">多长度与多位置检索</text>
           <rect x="778" y="162" width="152" height="34" rx="6" fill="#0b0c16" stroke="#423760"/>
-          <text x="788" y="183" fill="#d3c2f7" font-family="monospace" font-size="11">Version + LogP 轨迹</text>
-          <text x="778" y="222" fill="#b898fa" font-family="monospace" font-size="10.5">有界信用队列回流</text>
+          <text x="788" y="183" fill="#d3c2f7" font-family="monospace" font-size="11">显存与有效吞吐</text>
+          <text x="778" y="222" fill="#b898fa" font-family="monospace" font-size="10.5">配比与窗口调整</text>
 
           <!-- Bottom Bar: Numerical & Version Parity Gate -->
           <rect x="16" y="256" width="928" height="40" rx="8" fill="#101a22" stroke="#d9b372" stroke-opacity="0.45"/>
           <text x="34" y="280" fill="#d9b372" font-family="monospace" font-size="11.5" font-weight="700">CROSS-CUTTING GATE:</text>
-          <text x="190" y="280" fill="#cfdce8" font-family="monospace" font-size="11.5">全栈版本矩阵指纹 (Image / CUDA / PPU SDK / OFED) · FP64 单算子探针 · 零滞后 LogP 对账 · 500 步双轨回归</text>
+          <text x="190" y="280" fill="#cfdce8" font-family="monospace" font-size="11.5">全栈版本矩阵指纹 (Image / CUDA / PPU SDK / OFED) · FP64 单算子探针 · 分布式梯度对照 · 500 步双轨回归</text>
 
           <!-- Flow arrows -->
           <line x1="224" y1="130" x2="256" y2="130" stroke="#52dfc0" stroke-width="1.8" marker-end="url(#arr-mint)"/>
@@ -125,64 +127,72 @@
           <line x1="728" y1="130" x2="760" y2="130" stroke="#d9b372" stroke-width="1.8" marker-end="url(#arr-gold)"/>
           <path d="M 854 240 L 854 249 L 120 249 L 120 242" fill="none" stroke="#b898fa" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#arr-purple)"/>
         </svg>
-        <figcaption><strong>平台数据流与控制面闭环</strong><span>实线为前向训练与发布主链路；虚线为在线 RL 轨迹带版本与行为概率回流路径。</span></figcaption>
+        <figcaption><strong>平台数据流与控制面闭环</strong><span>实线为训练与评测，虚线为下一阶段调整配比的反馈路径。</span></figcaption>
       </figure>
     </section>
 
     <section aria-labelledby="flow-heading">
-      <h2 id="flow-heading">同一个平台如何承接三类训练任务</h2>
-      <p>切换任务类型，点击数据、执行、状态、验收四个阶段，查看每一环节的真实工程契约、关键指标与防线。</p>
+      <h2 id="flow-heading">把窗口拉长，先验证样本还是并行策略？</h2>
+      <p>先选「领域中训练」的长上下文环节。改动前一篇文档，核对后一篇的 logits 是否保持不变。通过后再改变上下文并行度，比较每步有效目标数和步时。切回预训练查看原始快照与归约路径。下列字段、配置和验收阈值均为设计示例。</p>
       <div class="deep-controls" id="workloads" role="group" aria-label="训练任务">
         <button type="button" data-workload="pre" aria-pressed="true">基座预训练</button>
-        <button type="button" data-workload="mid" aria-pressed="false">领域继续训练</button>
-        <button type="button" data-workload="post" aria-pressed="false">在线后训练</button>
+        <button type="button" data-workload="mid" aria-pressed="false">领域中训练</button>
       </div>
       <div class="flow-map" id="flow-map" role="group" aria-label="查看训练平台环节"></div>
       <div class="flow-detail plate" id="flow-detail" aria-live="polite"></div>
-      <noscript><p>启用 JavaScript 可切换任务。下方的四个专题可以直接阅读。</p></noscript>
+      <noscript><p>启用 JavaScript 可切换任务。下方的三个专题可以直接阅读。</p></noscript>
     </section>
 
-    <section aria-labelledby="trace-heading">
-      <h2 id="trace-heading">跨层排障演练</h2>
-      <p>这三个高频故障均发生在换设备、扩窗口或切语料后的首次扩容。切换故障样例，对比同一时间窗口下的核心取证路径与一线诊断命令。</p>
+    <section aria-labelledby="cluster-heading">
+      <h2 id="cluster-heading">训练开始之前，资源怎样交到研究员手里？</h2>
+      <p>在具身训练中，我接入过托管的 Volcano 作业，处理多机启动、数据检查和节点日志。下面用两节点八卡的参考配置，把作业接口、调度与容器运行时连起来。</p>
+      <div class="chapter-grid">
+        <a class="chapter-card" href="cluster.html"><small>01 / JOB LIFECYCLE</small><h3>有八张空卡，为什么还在排队？ ↗</h3><p>调配额和优先级，用 Rust 推演整组放置与异地调度，再复盘一次数据加载阻塞。</p></a>
+        <a class="chapter-card" href="cluster-sources.html"><small>02 / KUBERNETES</small><h3>谁负责预留和回滚？ ↗</h3><p>从 API Server 沿 Kubernetes 源码读到调度器、kubelet 和 CRI。</p></a>
+        <a class="chapter-card" href="node-runtime.html"><small>03 / NODE RUNTIME</small><h3>作业已经调度，首步还在等谁？ ↗</h3><p>拆解容器启动、Kata 隔离、CNI 与高速训练网络。</p></a>
+      </div>
+    </section>
+    <section id="incident-cases" aria-labelledby="trace-heading">
+      <h2 id="trace-heading">通信计时变长，为什么要先换掉数据源？</h2>
+      <p>切换两个慢步。第一组的跨域等待有 28 ms，第二组有一个副本花了 46 ms 等数据。对早到的副本，两者都可能表现为集合通信耗时上升。下面分解的是构造的关键路径，各段互不重叠，命令仅展示排查思路。</p>
       <div class="deep-controls" id="incidents" role="group" aria-label="故障样例">
         <button type="button" data-incident="fabric" aria-pressed="true">跨域通信变慢</button>
         <button type="button" data-incident="data" aria-pressed="false">数据供给断流</button>
         <button type="button" data-incident="precision" aria-pressed="false">训练损失漂移</button>
       </div>
       <div class="plate" id="incident" aria-live="polite"></div>
+      <div class="callout">
+        <strong>用一次重放决定往哪里查</strong>
+        <p>保持张量形状、长度分布、掩码和并行组不变，改用设备常驻批次。若最晚到达归约的时间明显提前，先到 <a href="ebpf.html">eBPF 排查</a> 核对读取和调度等待。若各卡到达接近但结束仍慢，就对照 <a href="fabric.html#transport">传输路径与缓冲复用</a>。</p>
+        <p>若步时相同、损失却分开，保留出错微批与更新前的权重，从 <a href="debugging.html">训练排障案例</a> 选择同环境重放、框架迁移或融合内核对照。先恢复可重复的数值基线，再比较速度。</p>
+      </div>
     </section>
 
     <section id="chapters" aria-labelledby="chapters-heading">
-      <h2 id="chapters-heading">四个核心技术专题</h2>
+      <h2 id="chapters-heading">训练执行中的三个技术专题</h2>
       <div class="chapter-grid">
         <a class="chapter-card" href="fabric.html">
           <small>01 / TRAINING RUNTIME</small>
           <h3>异构训练与 DeepSpeed 优化 ↗</h3>
-          <p>拆解两级分层集合通信、跨域张量控制面信封、RDMA 内存排序、ZeRO-1/2/3 显存与桶优化，以及 82% 理论上限的严密算式。</p>
+          <p>把 80 层分给两类设备，比较最慢一级。再追一片梯度，区分单卡发送量与整个跨域链路的字节数。</p>
           <div class="chapter-tags"><span>NV / PPU 混训</span><span>RDMA 排序</span><span>ZeRO-3 预取</span><span>BusBW 算式</span></div>
         </a>
         <a class="chapter-card" href="precision.html">
           <small>02 / NUMERICAL CORRECTNESS</small>
           <h3>全栈版本与算子精度 ↗</h3>
-          <p>IEEE-754 / BF16 / FP8 位级误差界、在线 Softmax 分子漏缩复现、PyTorch 零同步张量二分探针、DDP 有效 token 分母修复与版本矩阵。</p>
+          <p>用四个注意力分数复现跨块偏差，再用两卡长度不均衡的例子检查有效目标分母。两者都会让损失变化。</p>
           <div class="chapter-tags"><span>Online Softmax</span><span>FP8 E4M3/E5M2</span><span>张量二分</span><span>版本指纹</span></div>
         </a>
         <a class="chapter-card" href="data.html">
           <small>03 / DATA PLANE</small>
           <h3>PB 级数据供给与多层存储 ↗</h3>
-          <p>3 PB 二进制分片元数据内存核算、Feistel 无状态打乱、S3→Lustre→NVMe→Pinned RAM 四层限速、BDP 并发与原子消费游标。</p>
+          <p>从 3 PiB 语料推算清单大小，再测试检查点与训练读取争带宽。恢复时核对预取到第 416 条、只消费到第 400 条的差别。</p>
           <div class="chapter-tags"><span>4-Tier Cache</span><span>BDP 并发</span><span>令牌桶限速</span><span>DCP 游标</span></div>
         </a>
-        <a class="chapter-card" href="speculative.html">
-          <small>04 / GENERATION RUNTIME</small>
-          <h3>草稿模型与推测解码 ↗</h3>
-          <p>拒绝采样数学校正、PagedAttention KV 块提交/回滚事务、EAGLE-3 / MTP / N-gram 对比，以及 Roofline 批量拐点与线上回退熔断。</p>
-          <div class="chapter-tags"><span>Rejection Sampling</span><span>KV 回滚</span><span>EAGLE-3 / MTP</span><span>Roofline</span></div>
-        </a>
       </div>
+      <p class="dim">延伸阅读　<a href="https://yunhe12x.github.io/post-training-101/?lang=zh#loop">后训练系统闭环 ↗</a>　<a href="speculative.html">推理附录 · 草稿模型与推测解码 →</a></p>
     </section>
   </main>
-  <footer><div class="deep-wrap"><span>Cluster Notes · Full-Stack AI Infra Engineering Case</span><a href="../index.html">← 返回千卡训练手记</a></div></footer>
+  <footer><div class="deep-wrap"><span>Pre-training & Mid-training · Engineering Case</span><a href="../index.html">← 返回分布式训练框架</a></div></footer>
 </body>
 </html>

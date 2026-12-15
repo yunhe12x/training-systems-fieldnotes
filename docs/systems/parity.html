@@ -1,0 +1,210 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>JAX 与 PyTorch 训练对齐 · 相同 loss，为什么参数反向走？</title>
+  <meta name="description" content="在固定轨迹上重放 JAX、Optax 与 PyTorch 的 16 次 PPO 更新，逐步比对优势标准化、共享梯度、AdamW 状态与动作 VJP。附 CPU 脚本。">
+  <link rel="icon" href="../assets/logo.svg">
+  <link rel="stylesheet" href="../assets/deep-dive.css">
+  <link rel="stylesheet" href="../assets/katex/katex.min.css">
+  <link rel="stylesheet" href="parity.css">
+  <script defer src="../assets/katex/katex.min.js"></script>
+  <script defer src="parity-data.js"></script>
+  <script defer src="parity.js"></script>
+</head>
+<body id="top">
+  <header class="deep-bar"><div>
+    <a class="deep-brand" href="debugging.html"><img alt="" src="../assets/logo.svg" width="28" height="28">训练排障实验室</a>
+    <nav aria-label="案例章节"><a href="#replay">重放</a><a href="#objective">目标</a><a href="#optimizer">优化器</a><a href="#vjp">VJP</a><a href="#accept">验收</a><a href="#run">复算</a></nav>
+  </div></header>
+  <main class="deep-wrap parity">
+    <section class="deep-hero intro-pair">
+      <div><span class="eyebrow">JAX　/　PyTorch　·　训练对齐</span>
+        <h1>损失完全相同，<br>参数却走向两边。</h1>
+        <p class="deep-lead">同一份动作、同一批回报、同一组初始权重。首步的 loss 连小数最后一位都相同。做完一次 AdamW 更新，一个参数增加了，另一个实现里它却在减小。</p>
+        <div class="refs"><a href="#replay">对照两条训练轨迹 ↓</a><a href="check_parity.py" download>下载 CPU 脚本 ↓</a></div>
+      </div>
+      <figure class="comparison">
+        <figcaption>同一个参数 θ₀ <span>CPU 实测 · 更新 1</span></figcaption>
+        <div><small>观测项</small><strong>PyTorch</strong><strong>JAX</strong></div>
+        <div><small>总损失</small><b>0.109375</b><b>0.109375</b></div>
+        <div><small>梯度</small><b>−0.022026</b><b>+0.022910</b></div>
+        <div><small>参数增量</small><b>+9.9875e−4</b><b>−1.0012e−3</b></div>
+        <p>首个差异出现在标准差。一个分母是 3，一个是 4。两边都在用 FP64。</p>
+      </figure>
+    </section>
+    <aside class="origins"><strong>实验来源</strong><p>我在双臂插接的 PPO 更新里用到了优势标准化、策略裁剪和价值回归。这里把这几项抽成四条样本、两个参数，用 JAX 和 PyTorch 在 CPU 上重新实现。数值来自这份小实验。<a href="determinism.html">同轨迹 GPU 审计</a>是另一次项目复盘，原项目没有据此判定跨框架故障。</p></aside>
+    <section id="replay">
+      <span class="eyebrow">01　/　Replay</span>
+      <h2>先把两条训练轨迹放到同一个坐标系</h2>
+      <p>重复使用同一批冻结的 rollout，跑 16 次全批更新。以 PyTorch 为基准。先看默认标准差，再统一分母。最后试着只恢复参数，观察第九次更新。</p>
+      <div class="plate">
+        <div class="deep-controls scenarios" role="group" aria-label="选择一次对照实验">
+          <button data-test="defaults" aria-pressed="true">默认标准差</button>
+          <button data-test="aligned" aria-pressed="false">统一分母</button>
+          <button data-test="eager" aria-pressed="false">去掉外层 JIT</button>
+          <button data-test="fp32" aria-pressed="false">两边用 FP32</button>
+          <button data-test="epsilon" aria-pressed="false">ε 移入根号</button>
+          <button data-test="restart" aria-pressed="false">只恢复权重</button>
+        </div>
+        <p class="status" id="description"></p>
+        <div class="paired">
+          <div>
+            <div class="axis"><b>参数 θ₀</b><span class="torch">PyTorch</span><span class="jax">JAX + Optax</span></div>
+            <svg id="curves" role="img" aria-label="两条更新轨迹，共用固定纵轴，更新序号为横轴" viewBox="0 0 460 235"></svg>
+            <label for="time" class="slider">已完成的更新 <output for="time" id="step">1 / 16</output></label>
+            <input type="range" id="time" value="1" min="1" max="16" step="1">
+            <div class="move"><button id="prev" type="button">上一步</button><button id="first" type="button">关键一步</button><button id="next" type="button">下一步</button></div>
+            <p id="peak"></p>
+          </div>
+          <div>
+            <table id="tensors">
+              <caption>当前步 · 首个参数与第一个样本</caption>
+              <thead><tr><th>检查点</th><th>PyTorch</th><th>JAX</th></tr></thead>
+              <tbody></tbody>
+            </table>
+            <p class="note">表中损失与梯度在更新前读取。矩、计数和权重在更新后读取。高亮行标出本次对照最值得检查的位置。</p>
+          </div>
+        </div>
+        <div class="answer" aria-live="polite"><strong id="cause"></strong><p id="finding"></p></div>
+        <details>
+          <summary>展开当前步的原始数值与逐项绝对误差</summary>
+          <p>每个字段依次列出 PyTorch、JAX 和两者逐元素最大绝对差。这里保留两个参数和全部四条样本。</p>
+          <pre id="raw"></pre>
+        </details>
+        <noscript>启用 JavaScript 可读取测量文件和切换对照。下文给出完整输入与推导。</noscript>
+      </div>
+      <p>真实任务中的“精度下降”可能指验证指标、动作误差或闭环成功率。它们回答的问题不同。先冻结同一份评测集和解码器，再把同一个 checkpoint 分别交给两边执行。如果加载后的第一次预测就不一致，训练循环还没有机会造成差异。</p>
+    </section>
+    <section id="objective">
+      <span class="eyebrow">02　/　Loss and gradients</span>
+      <h2>四条样本就能算出梯度为什么翻转</h2>
+      <p>下面是完整输入。回报 R 取 0 或 1，旧价值 V 给出未标准化优势 A = R − V。旧策略是均值为零、标准差为 1 的高斯分布。策略头与价值头共享一组参数 θ，初值为 (0.125, −0.25)。</p>
+      <div class="examples">
+        <table><caption>固定 rollout · 一维动作</caption>
+          <thead><tr><th>样本</th><th>动作 a</th><th>回报 R</th><th>旧价值 V</th><th>优势 A</th></tr></thead>
+          <tbody><tr><th>0</th><td>1</td><td>0</td><td>0</td><td>0</td></tr>
+          <tr><th>1</th><td>0.75</td><td>0</td><td>−0.25</td><td>0.25</td></tr>
+          <tr><th>2</th><td>−0.5</td><td>1</td><td>0.5</td><td>0.5</td></tr>
+          <tr><th>3</th><td>0.5</td><td>1</td><td>0.25</td><td>0.75</td></tr></tbody>
+        </table>
+        <div>
+          <div class="formula">X=\begin{bmatrix}1&0\\0&1\\0&1\\0&1\end{bmatrix},\qquad Z=\begin{bmatrix}0&0\\0&1\\1&0\\1&0\end{bmatrix}</div>
+          <div class="formula">\mu=X(\theta-\theta^{old})</div>
+          <div class="formula">\hat V=V+Z(\theta-\theta^{old})</div>
+        </div>
+      </div>
+      <h3>第一处差异在损失之前</h3>
+      <p>四个优势的均值是 0.375，中心化后的平方和是 0.3125。为了复现项目中的保护逻辑，分母下限设成 0.04。这批数据没有触发下限。</p>
+      <div class="mathline"><div class="formula">s_c=\sqrt{\frac{0.3125}{4-c}}</div><div class="formula">\tilde A_i=\frac{A_i-0.375}{\max(s_c,0.04)}</div></div>
+      <div class="examples cards">
+        <article><h4>PyTorch　/　默认 c = 1</h4><pre><code>sigma = adv.std()
+# 0.3227486122</code></pre><p>第一个样本的标准化优势为 −1.161895。</p><a href="https://docs.pytorch.org/docs/2.8/generated/torch.std.html">torch.std · correction ↗</a></article>
+        <article><h4>JAX　/　默认 c = 0</h4><pre><code>sigma = jnp.std(adv)
+# 0.2795084972</code></pre><p>同一个样本变成了 −1.341641。</p><a href="https://docs.jax.dev/en/latest/_autosummary/jax.numpy.std.html">jnp.std · ddof ↗</a></article>
+      </div>
+      <p>两种标准差都有明确的定义。迁移这份训练逻辑时，若希望保持原来 PyTorch 的统计方式，就显式写 <code>correction=1</code> 与 <code>ddof=1</code>。如果决定统一用总体方差，两个入口都要改，并用新基准重新验收。</p>
+      <h3>为什么只看损失曲线会漏掉它？</h3>
+      <p>同一个动作在新旧策略下的密度比记为 r。第一步还没改权重，所有 r 都等于 1。被减去均值的优势求和为零，因此两边策略损失都为零。价值损失恰好都是 0.109375。</p>
+      <div class="mathline">
+        <div class="formula">r_i=\exp\left(\frac{a_i^2-(a_i-\mu_i)^2}{2}\right)</div>
+        <div class="formula">L_\pi=-\frac14\sum_i\min\{r_i\tilde A_i,\ \operatorname{clip}(r_i,0.8,1.2)\tilde A_i\}</div>
+        <div class="formula">L_V=\frac{1}{8}\sum_i(\hat V_i-R_i)^2,\quad L=L_\pi+L_V</div>
+      </div>
+      <p>可是一旦求导，四个样本不再对称。第一维参数只改变样本 0 的策略均值，却同时改变样本 2 和 3 的价值预测。首步没有触发比率裁剪。</p>
+      <div class="mathline">
+        <div class="formula">\partial_0L_\pi=-\frac14\,a_0\tilde A_0=\frac{0.375}{4s_c}</div>
+        <div class="formula">\partial_0L_V=\frac{-0.5-0.75}{4}=-0.3125</div>
+      </div>
+      <div class="balance">
+        <div><span>PyTorch</span><b>+0.290474</b> − 0.3125 <strong>= −0.022026</strong></div>
+        <div><span>JAX</span><b>+0.335410</b> − 0.3125 <strong>= +0.022910</strong></div>
+      </div>
+      <p>这个反例刻意让两个头对同一参数施加相反作用。只有一个策略头时，正比例缩放优势并不会单独翻转它的梯度。共享参数、价值损失、其他辅助项与裁剪，决定了比例差异能否变成方向差异。</p>
+      <details><summary>如果切到多卡，怎样避免再引入第三种标准差？</summary>
+        <p>先固定统计窗口。整批 rollout、每个 minibatch 和每个 rank 分别标准化，会产生不同的目标。如果约定对整批有效样本标准化，可先同步有效数和总和，求全局均值，再对中心化平方和做一次全局归约。跨副本只数不重复的有效样本。</p>
+        <div class="formula">s^2=\frac{\sum_r\sum_{i\in r}(A_i-\bar A)^2}{N-c}</div>
+        <p>本地样本为空的 rank 也要参与计数。全局 N ≤ c 时，明确重新组批或跳过更新，标准差下限无法修复未定义的方差。分片方差直接取平均还会漏掉各片均值之间的差异。</p>
+        <a href="training-101.html#gradient">另一种会改变方向的错误 · 微批等权 ↗</a>
+      </details>
+    </section>
+    <section id="optimizer">
+      <span class="eyebrow">03　/　Optimizer state</span>
+      <h2>梯度对齐以后，别急着放过优化器</h2>
+      <p>把两边的模型参数、矩估计和 step 计数分开保存。用同一份外部梯度喂给优化器，分别检查更新后的 m、v、偏差校正和最终增量。为了暴露第一处差异，这里冻结学习率与权重衰减。所有步的梯度范数都小于 0.499，脚本逐步断言，排除了 0.5 梯度裁剪阈值的影响。</p>
+      <div class="mathline">
+        <div class="formula">\hat m_k=\frac{m_k}{1-\beta_1^k},\quad \hat v_k=\frac{v_k}{1-\beta_2^k}</div>
+        <div class="formula">\Delta\theta=-\eta\left(\frac{\hat m_k}{\sqrt{\hat v_k+\epsilon_{\rm in}}+\epsilon_{\rm out}}+\lambda\theta\right)</div>
+      </div>
+      <div class="examples cards">
+        <article><h3>ε 的位置</h3><p>基准在根号外加 10⁻⁸。对照组只在根号内加同一个数。对于小二阶矩，根号内的 10⁻⁸ 会将分母最低值抬高到 10⁻⁴。这是人为改变配置。Optax 本身就提供两个独立选项。</p><a href="#replay" data-jump="epsilon">比较第一个参数的增量 ↑</a></article>
+        <article><h3>第九步恢复</h3><p>前八次更新保留完整状态，之后只在 JAX 一侧用当前权重重新初始化优化器。第九次反向仍能通过数值对照，随后两侧偏差校正用的计数却是 9 与 1。重新载入两份矩和正确计数，再验证恢复后的第一步。</p><a href="#replay" data-jump="restart">定位丢失的状态 ↑</a></article>
+      </div>
+      <h3>对应到本次运行版本的源码</h3>
+      <ol class="source-map">
+        <li><b>标准差</b><p>从 <a href="https://github.com/pytorch/pytorch/blob/v2.8.0/aten/src/ATen/native/ReduceOps.cpp#L1889-L1906">ATen 的默认修正量</a>，对到 <a href="https://github.com/jax-ml/jax/blob/jax-v0.6.2/jax/_src/numpy/reductions.py#L1166-L1179">JAX 的 ddof</a> 和 <a href="https://github.com/jax-ml/jax/blob/jax-v0.6.2/jax/_src/numpy/reductions.py#L1128-L1141">normalizer 相减的位置</a>。检查统计轴、where 掩码和分母，不能只比最终标量。</p></li>
+        <li><b>PyTorch</b><p><a href="https://github.com/pytorch/pytorch/blob/v2.8.0/torch/optim/adamw.py#L27-L51">AdamW 启用解耦衰减</a>。这次 CPU 运行显式关闭 fused 与 foreach。顺着 <a href="https://github.com/pytorch/pytorch/blob/v2.8.0/torch/optim/adam.py#L517-L535">单张量实现</a> 找到 <code>sqrt → add_(eps) → addcdiv_</code>。</p></li>
+        <li><b>Optax</b><p><a href="https://github.com/google-deepmind/optax/blob/v0.2.5/optax/_src/alias.py#L713-L728">adamw 的变换顺序</a>包括自适应缩放、衰减和学习率。再去 <a href="https://github.com/google-deepmind/optax/blob/v0.2.5/optax/_src/transform.py#L275-L306">scale_by_adam</a> 区分 <code>eps_root</code> 与 <code>eps</code>。恢复时按参数身份和形状核对树中每个叶子的状态。</p></li>
+      </ol>
+      <p class="note">联合运行可以发现两边何时开始分离。独立验证优化器时，要把同一份梯度和旧状态分别注入两边。若两边已经在用不同权重继续训练，后续差异会混入轨迹反馈。</p>
+    </section>
+    <section id="vjp">
+      <span class="eyebrow">04　/　Vector–Jacobian product</span>
+      <h2>动作值一模一样，反向却少了一条路径</h2>
+      <p>在机器人的实时动作分块中，新生成的动作需要衔接上一块还没执行的前缀。我检查过一处梯度追踪顺序问题。训练时求的是权重梯度，这里求的是输出对当前动作输入的敏感度。两者都能用同一个办法检查，固定上游向量，直接对照向量与雅可比矩阵的乘积。</p>
+      <p>把速度场缩成线性映射，x 是行向量。选择非对称矩阵，方便发现转置错误。令上一段动作目标为 p，重叠位置的权重在这里取 1。</p>
+      <div class="mathline">
+        <div class="formula">A=\begin{bmatrix}1&2\\-0.5&0.25\end{bmatrix},\quad v(x)=xA</div>
+        <div class="formula">y=x-tv(x),\qquad g=p-y</div>
+        <div class="formula">\operatorname{VJP}(g)=g(I-tA)^\top=g-tgA^\top</div>
+      </div>
+      <div class="examples cards">
+        <article><h4>缺失速度分支</h4><pre><code># x 一开始不跟踪梯度
+v = x @ A
+x.requires_grad_(True)
+y = x - t * v
+grad(y, x, grad_outputs=g)</code></pre><p>先算出的 v 与 x 在反向图里没有连线。前向仍用相同的值，求导时只剩恒等映射，结果退化为 g。</p></article>
+        <article><h4>保留完整路径</h4><pre><code>x.requires_grad_(True)
+v = x @ A
+y = x - t * v
+grad(y, x, grad_outputs=g)</code></pre><p>在速度计算前就开启追踪。把 g 当作固定的外部向量传入。不能换成对 <code>(g * y).sum()</code> 直接求导并同时让 g 参与求导。</p></article>
+      </div>
+      <div class="plate vjp">
+        <b>逐项核对两个动作维度</b>
+        <p class="note">x = [0.25, −0.5]　p = [0.125, −0.1875]。五组输入均已用 CPU 复算。</p>
+        <div class="deep-controls" role="group" aria-label="速度场时间 t">
+          <button data-vjp="0" aria-pressed="false">t = 0</button><button data-vjp="1" aria-pressed="false">0.25</button><button data-vjp="2" aria-pressed="true">0.50</button><button data-vjp="3" aria-pressed="false">0.75</button><button data-vjp="4" aria-pressed="false">1.00</button>
+        </div>
+        <div class="vectors" id="vectors"></div>
+        <div class="answer" aria-live="polite"><strong id="v-result"></strong><p id="v-reason"></p></div>
+      </div>
+      <p>用 <a href="https://docs.jax.dev/en/latest/_autosummary/jax.vjp.html">jax.vjp</a> 取得回拉函数，再传入与 <a href="https://docs.pytorch.org/docs/2.8/generated/torch.autograd.grad.html">torch.autograd.grad</a> 相同的余切向量。两边都要对解析式验算。两个实现也可能犯相同的错误。</p>
+    </section>
+    <section id="accept">
+      <span class="eyebrow">05　/　Beyond one step</span>
+      <h2>如果真正下降的是闭环成功率呢？</h2>
+      <p>对一个长周期训练作业，我会把一次昂贵的重跑拆成下面五轮。每轮用同一份输入，只放开一个变量。上一轮没有排除的问题，留在那一轮处理。</p>
+      <ol class="source-map checks">
+        <li><b>01　评测</b><p>固定模型和观测，先比较反归一化前后的动作、关节顺序、控制频率和成功判据。把相同的动作序列喂给同一环境。如果已经存在评测差异，先统一评测器和版本。</p></li>
+        <li><b>02　输入</b><p>导出解码后的图像、token、有效位置、动作归一化统计、采样时间与噪声。跨框架共享采样结果。相同的整数种子不保证 <a href="https://docs.jax.dev/en/latest/random-numbers.html">JAX 的显式随机键</a> 和 PyTorch 生成相同序列。</p></li>
+        <li><b>03　前反向</b><p>先查权重转置、QKV 打包、归一化轴和掩码含义。固定一份上游梯度，对照层输出、输入梯度和参数梯度。发现异常后用微型张量与独立解析式复算。<a href="fusion.html">继续看融合算子的布局反例 ↗</a></p></li>
+        <li><b>04　执行栈</b><p>先在同一后端重复运行，再比较跨框架误差。依次放开 JIT、混合精度、融合、分片与多卡归约。记录实际乘法和累加精度。参考 <a href="https://docs.jax.dev/en/latest/_autosummary/jax.default_matmul_precision.html">JAX 矩阵乘法精度选项</a> 与 <a href="https://docs.pytorch.org/docs/2.8/notes/numerical_accuracy.html">PyTorch 数值说明</a>。每次先重放一步，再延长到首次偏离的迭代。</p></li>
+        <li><b>05　学习结果</b><p>固定训练预算与配对的评测初始状态，按训练种子分别比较任务成功率、失误类型、动作幅度和达到目标所需时间。同一条轨迹上的多个窗口不能冒充独立回合。如果误差始终低于步级阈值，闭环仍分离，回放第一次动作分叉前后的观测与环境状态，再跨种子验证。</p></li>
+      </ol>
+      <p class="answer">这次算例证明，统计定义、计算图和优化器状态都可以独立改变更新。它不能预测完整策略在 CPU、GPU 或国产卡上的任务成功率，也无法给所有算子规定同一个容差。</p>
+    </section>
+    <section id="run">
+      <span class="eyebrow">06　/　Reproduction</span>
+      <h2>复算这 16 步</h2>
+      <p>页面读取的是脚本保存的原始数值。实验使用 Python 3.12.14、PyTorch 2.8.0+cpu、JAX / jaxlib 0.6.2、Optax 0.2.5、NumPy 2.2.6。固定学习率 0.001、β₁ = 0.9、β₂ = 0.999、权重衰减 0.01。高斯方差固定，熵项梯度为零。</p>
+      <div class="refs"><a href="check_parity.py" download>下载 check_parity.py ↓</a><a href="check_parity.py">查看源码 ↗</a><a href="parity-data.js">查看完整数值 ↗</a></div>
+      <pre><code>python -m pip install numpy==2.2.6 jax==0.6.2 optax==0.2.5 chex==0.1.90 torch==2.8.0
+python check_parity.py
+python check_parity.py --write-js parity-data.js</code></pre>
+      <p class="note">在独立 Python 环境中运行，无需下载模型。脚本显式启用 JAX 64 位。对齐组逐项断言 FP64 最大绝对差小于 10⁻¹²，FP32 小于 10⁻⁵。这些阈值只针对这里的微型输入。输入字典序列化后的 SHA-256 为 <code id="digest"></code>。</p>
+    </section>
+    <footer><a href="debugging.html">← 看其他排障案例</a><a href="determinism.html">同一批轨迹，两次 GPU 更新为何不一致？ →</a><a href="#top">回到开头 ↑</a></footer>
+  </main>
+</body>
+</html>

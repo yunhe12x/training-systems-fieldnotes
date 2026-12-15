@@ -58,3 +58,39 @@ test('the checked-in site matches the Markdown notes', async () => {
     assert.equal((note.html.match(/class="experiment"/g) || []).length, note.lab ? 1 : 0)
   }
 })
+
+const budget = runInNewContext(
+  source + '\n' + await readFile(new URL('workload.js', assets), 'utf8') + '\nTrainingBudget',
+)
+test('token weights match a single concatenated batch, including the equally weighted limit', () => {
+  for (let n = 512; n <= 4096; n += 512) {
+    const stats = budget.loss(n)
+    const tokens = [...Array(4096).fill(2), ...Array(n).fill(4)]
+    assert.equal(stats.global, tokens.reduce((a, b) => a + b) / tokens.length)
+    assert.equal(stats.weightB, n / tokens.length)
+    assert.equal(stats.relativeWeight, 4096 / n)
+  }
+})
+test('CP and sequence length preserve the input-token budget while changing the attention cost', () => {
+  const pairs = (l) => l * (l + 1) / 2
+  for (const length of [4096, 16384, 32768, 131072]) {
+    for (const cp of CP) {
+      const r = budget.windowCost(length, cp)
+      assert.equal(r.DP * cp, 32)
+      assert.equal(r.microbatches * r.DP * length, 4194304)
+      assert.equal(r.localLength * cp, length)
+      assert.equal(r.pairRatio, (r.sequences * pairs(length)) / (1024 * pairs(4096)))
+    }
+  }
+})
+
+const algorithmCases = runInNewContext(
+  (await readFile(new URL('algorithms.js', assets), 'utf8')) + '\nalgorithmCases',
+)
+test('algorithm examples vary the specified cost while holding other dimensions fixed', () => {
+  const { zero, gqa, moe, rope } = algorithmCases
+  assert.deepEqual([0, 1, 2, 3].map(i => zero.calculate(i)[0]), ['16 GB', '5.5 GB', '3.75 GB', '2 GB'])
+  assert.deepEqual([0, 1, 2, 3].map(i => gqa.calculate(i)[0]), ['128 MiB', '64 MiB', '32 MiB', '16 MiB'])
+  assert.deepEqual([0, 1, 2, 3].map(i => moe.calculate(i)[1]), ['8×', '4×', '2×', '1×'])
+  assert.deepEqual([0, 1, 2, 3].map(i => rope.calculate(i)[1]), ['-1,023', '-4,095', '-8,191', '-16,383'])
+})

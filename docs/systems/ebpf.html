@@ -1,0 +1,242 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#060a0f">
+  <title>首批数据迟迟不来，worker 在等什么？ · Linux eBPF 性能观测 — 周涵韬</title>
+  <meta name="description" content="从一次具身训练 DataLoader 首批阻塞记录出发，按线程重建元数据调用、睡眠和 CPU 排队时间，重算直方图，判断什么时候证据不足。">
+  <link rel="icon" href="../assets/logo.svg">
+  <link rel="stylesheet" href="../assets/deep-dive.css">
+  <link rel="stylesheet" href="ebpf.css">
+  <script src="ebpf.js" defer></script>
+</head>
+<body id="top">
+  <header class="deep-bar"><div>
+    <a class="deep-brand" href="cluster.html#observability"><img src="../assets/logo.svg" alt="" width="28" height="28">集群排障</a>
+    <nav aria-label="观测章节"><a href="#probe">归属</a><a href="#trace">回放</a><a href="#histogram">分桶</a><a href="#verify">验收</a></nav>
+  </div></header>
+  <main class="deep-wrap diagnostic">
+    <div class="cover">
+      <div>
+        <a class="back" href="debugging.html">← 排障案例</a>
+        <p class="eyebrow">Linux eBPF　/　DataLoader</p>
+        <h1>首批数据迟迟不来，<br>worker 在等什么？</h1>
+        <p class="intro">一次具身训练调整了数据加载依赖。本地磁盘能跑，换到共享文件系统后，模型迟迟进不了第一次前向。我先把 worker 数降下来让作业运行，再把导入依赖这一步单独计时。</p>
+        <a class="jump" href="#trace">按事件拆解一次等待 ↓</a>
+      </div>
+      <figure class="record">
+        <figcaption><strong>当时留下的四条记录</strong><a href="cluster.html#observability">项目复盘 ↗</a></figcaption>
+        <div><span>8 个 worker　·　等首批</span><b>&gt; 20 min</b></div>
+        <div><span>2 个 worker　·　每步等数据</span><b>2.47 s</b></div>
+        <div><span>单独导入训练依赖</span><b>≈ 40 s</b></div>
+        <div><span>恢复原启动方式　·　每步等待</span><b>0.004 s</b></div>
+        <p>减少 worker 后，GPU 使用率仍约为 3%。几次记录的启动方式、并发度和计时范围不同，不能把它们相除当作训练加速比。</p>
+      </figure>
+    </div>
+    <p class="boundary"><strong>证据到哪里为止</strong>　已有记录能把排查范围缩到数据加载和进程启动，但没有当时的逐线程事件。下文是我会如何用 eBPF 复测的设计。事件和分布全部为构造数据，页面仅在浏览器中计算。</p>
+
+    <section id="probe">
+      <span class="eyebrow">01　/　观测设计</span>
+      <h2>先把一段等待归给正确的 worker</h2>
+      <p><a href="https://docs.python.org/3/library/multiprocessing.html#contexts-and-start-methods">spawn</a> 会启动新解释器。多个子进程同时导入模块，可能向共享盘集中请求文件元数据，也可能只是一起争抢 CPU。一次导入约 40 秒，无法单独解释超过 20 分钟的首批等待。</p>
+      <div class="pair">
+        <article>
+          <small>训练侧　/　标出阶段</small>
+          <h3>从创建迭代器之前开始</h3>
+          <p>父进程标记 <code>iter(loader)</code> 前后、首次 <code>next()</code> 返回和第一次前向。子进程标记 <a href="https://docs.pytorch.org/docs/2.15/data.html#torch.utils.data.DataLoader">worker_init_fn</a> 和首个样本就绪。解释器启动和部分模块导入早于这个回调，只在回调里计时会漏掉它们。</p>
+        </article>
+        <article>
+          <small>节点侧　/　标出身份</small>
+          <h3>从容器定位到线程</h3>
+          <p>观测范围限于本机自己的训练容器。按作业尝试、容器叶级 cgroup v2 ID 和有效时间确定范围。用运行时映射对齐容器与宿主 PID，再按线程生命周期关联 TGID、TID、rank 和 worker。还没识别的子进程先保留为未归属。</p>
+        </article>
+      </div>
+      <h3 id="sample">第一轮只问一个问题，慢调用真的多吗？</h3>
+      <p>我会先选一个已经确认身份的本机训练 worker，短时测量它的元数据调用。若耗时集中在微秒级，仍需检查累计调用量。一次很快的操作重复几十万次，也能卡住冷启动。只有发现长调用与首批等待窗口重叠，才继续加调度事件。</p>
+      <details>
+        <summary>展开 bpftrace 示例 · 用 15 秒统计一个 worker 的调用分布</summary>
+        <p>这是为 Linux / bpftrace 0.24 编写的复测示例，尚未在目标节点执行。把示例保存为 <code>worker.bt</code>。在自己的训练节点上，先确认本机存在下面一对 tracepoint，使用作业管理器已记录的 worker 宿主 TGID 和叶级 cgroup v2 数字 ID。两个参数都指向同一训练进程。</p>
+        <pre aria-label="bpftrace 仅累计本作业的调用耗时"><code>tracepoint:syscalls:sys_enter_newfstatat
+/pid == $1 &amp;&amp; cgroup == $2/
+{
+  if (has_key(@start, tid)) {
+    @overlap = count();
+  }
+  @start[tid] = nsecs(monotonic);
+  @entered = count();
+}
+
+tracepoint:syscalls:sys_exit_newfstatat
+/pid == $1 &amp;&amp; cgroup == $2/
+{
+  $end = nsecs(monotonic);
+  if (has_key(@start, tid)) {
+    $elapsed = $end - @start[tid];
+    delete(@start, tid);
+    @complete = count();
+    @duration_us = hist($elapsed / 1000);
+    @total_ns = sum($elapsed);
+  } else {
+    @missing_entry = count();
+  }
+}
+
+interval:s:15 { exit(); }
+END { clear(@start); }</code></pre>
+        <pre><code>bpftrace worker.bt "$WORKER_TGID" "$WORKER_CGROUP_ID"</code></pre>
+        <p>这轮只在内核中按 TID 临时配对，输出总次数、累计时间和直方图。不要将 <code>@total_ns</code> 直接除以窗口时长当作阻塞占比，多个线程的调用会重叠。如果 worker 存活期没有覆盖观测窗口、发生重启或身份变化，这次采样作废。发现重复入口或缺少配对时，先查窗口边界与映射容量。</p>
+        <p>首批可能等待数分钟。15 秒窗口只回答这段时间内发生了什么，已经结束的启动事件无法事后补采。脚本只量一次调用的进出时间，下一节用另外两个调度事件拆解调用内部的等待。浏览器中的分桶从原始合成事件直接计算。</p>
+        <p><a href="https://bpftrace.org/docs/release_024/stdlib">bpftrace 0.24 · 时钟、映射与聚合函数 ↗</a>　<a href="https://bpftrace.org/docs/release_024/language">参数与探针语法 ↗</a></p>
+      </details>
+      <h3>第二轮把一次元数据访问拆成四个观测点</h3>
+      <p>以 Linux 上的一次 <a href="https://man7.org/linux/man-pages/man2/stat.2.html">newfstatat</a> 为例。先核对本机内核的<a href="https://docs.kernel.org/trace/events.html#event-formats">事件格式</a>和实际调用种类。这里只统计事件类型、匿名线程编号、相对时间与调度状态，不记录路径、参数、返回内容或样本。</p>
+      <dl class="hooks">
+        <div><dt>sys_enter_newfstatat</dt><dd>在调用线程上下文中用 <code>bpf_get_current_cgroup_id()</code> 过滤目标容器。核对本次任务的线程身份后，用 <code>bpf_ktime_get_ns()</code> 记开始时刻，并登记当前调用序号。</dd></div>
+        <div><dt>sched_switch</dt><dd>用 <code>prev_pid</code> 看目标线程何时切出，用 <code>next_pid</code> 看它何时重新上核。按当前内核解释 <code>prev_state</code>，区分睡眠和仍可运行的切出。抢占标志可能单独占一位，不能简单地把非零值都判为睡眠。</dd></div>
+        <div><dt>sched_wakeup</dt><dd>匹配事件中的目标 <code>pid</code> 与活跃调用。此处 <code>current</code> 可能是另一个线程，用它的 cgroup 过滤会漏掉目标 worker 被别人唤醒的事件。只保留已登记且仍属本次尝试的目标。</dd></div>
+        <div><dt>sys_exit_newfstatat</dt><dd>再次核对归属，用同一线程的结束时间减去入口时间，先更新内核直方图，再清理在途记录。身份变化、入口缺失或重复则计入质量计数，避免污染下一次调用。</dd></div>
+      </dl>
+      <div class="refs-local">
+        <a href="https://github.com/torvalds/linux/blob/v6.12/include/trace/events/sched.h">Linux 6.12 调度事件定义 ↗</a>
+        <a href="https://man7.org/linux/man-pages/man7/bpf-helpers.7.html">BPF 身份与时钟函数 ↗</a>
+      </div>
+      <details>
+        <summary>反例　为什么在所有挂点过滤 current 会丢掉唤醒？</summary>
+        <p>设本次尝试的线程 T17 在入口登记为第 3 代，所属容器记为 A。T17 睡眠后，内核在另一执行上下文中将它唤醒。此时按当前任务是否属于 A 过滤，可能把这次唤醒直接丢掉。T17 切回时只剩两次切换，无法区分睡眠和排队。</p>
+        <p>我的处理方式是只用目标 TID 查询本机已登记的活跃线程，匹配代次和调用序号。线程退出即清理索引，发现迁移到其他 cgroup 或身份不再可信就丢弃该区间。唤醒来源无需记录。下方“缺唤醒记录”可以回放这个信息缺口。</p>
+      </details>
+      <details>
+        <summary>为什么不能用 CPU 编号配对？用户态的时钟又怎么对齐？</summary>
+        <p><code>bpf_get_current_pid_tgid()</code> 的高 32 位是 TGID，低 32 位是当前 TID。同一进程内多个线程可以同时调用，线程也能从 CPU 2 迁移至 CPU 5。入口时间放在跨 CPU 共享的有界哈希表里。线程退出、容器重启或窗口结束时清理，复用的 TID 另起一代。</p>
+        <p>内核单调时钟不含系统挂起时间。训练进程用 <a href="https://docs.python.org/3/library/time.html#time.monotonic_ns">time.monotonic_ns()</a> 标记阶段，先确认同机时钟基准与时间命名空间偏移。拿不到可靠偏移就只比较各自的持续时间。跨节点不直接相减。</p>
+      </details>
+    </section>
+
+    <section id="trace">
+      <span class="eyebrow">02　/　合成事件回放</span>
+      <h2>同样是 8.4 ms，换一个唤醒时刻会怎样？</h2>
+      <p>线程 T17 在 CPU 2 进入一次元数据调用，切出后在 CPU 5 继续。拖动唤醒点，看离开 CPU 的时间怎样分成睡眠和排队。再试试抢占、丢事件或在调用结束前停止观测。</p>
+      <div class="lab">
+        <div class="lab-head"><strong>T17　/　一次 newfstatat</strong><small>构造数据 · 相对时钟</small></div>
+        <div class="switches" role="group" aria-label="回放条件" hidden>
+          <button type="button" data-mode="sleep" aria-pressed="true">晚唤醒</button>
+          <button type="button" data-mode="queue" aria-pressed="false">早唤醒</button>
+          <button type="button" data-mode="preempt" aria-pressed="false">被抢占</button>
+          <button type="button" data-mode="loss" aria-pressed="false">缺唤醒记录</button>
+          <button type="button" data-mode="cut" aria-pressed="false">窗口截断</button>
+        </div>
+        <div class="replay">
+          <div>
+            <div class="columns"><span>事件</span><span>发生时刻 / ns</span></div>
+            <ol id="events" aria-label="相对于入口的事件时刻">
+              <li><span>进入调用</span><b>0</b></li>
+              <li><span>切出 · 睡眠</span><b>160,000</b></li>
+              <li><span>被唤醒</span><b>8,060,000</b></li>
+              <li><span>重新上核</span><b>8,260,000</b></li>
+              <li><span>退出调用</span><b>8,400,000</b></li>
+            </ol>
+          </div>
+          <div class="readout">
+            <div class="columns"><span id="duration-label">调用墙钟耗时</span><strong id="duration">8,400 μs</strong></div>
+            <div class="track" id="slices" aria-hidden="true"></div>
+            <dl class="totals">
+              <div data-part="on"><dt>上核区间</dt><dd id="on">300 μs</dd></div>
+              <div data-part="sleep"><dt>睡眠</dt><dd id="sleep">7,900 μs</dd></div>
+              <div data-part="run"><dt>可运行等待</dt><dd id="run">200 μs</dd></div>
+              <div data-part="unknown"><dt>未能区分</dt><dd id="unknown">0 μs</dd></div>
+            </dl>
+            <label class="slide" hidden>
+              <span>唤醒时刻 <output for="wake" id="wake-at">8,060 μs</output></span>
+              <input id="wake" type="range" min="160" max="8260" step="10" value="8060">
+            </label>
+          </div>
+        </div>
+        <div class="finding" aria-live="polite" aria-atomic="true">
+          <strong id="diagnosis">先查睡眠发生在哪个阶段</strong>
+          <p id="reason">线程睡眠 7,900 μs。它可能在等文件系统、锁或其他内核工作。只凭这一段无法给共享盘定责。</p>
+        </div>
+        <noscript>启用 JavaScript 可以改变唤醒点、回放缺失事件和重算下一节的分布。</noscript>
+      </div>
+      <p>默认样本的睡眠时间为 (8,060,000 − 160,000) ÷ 1,000 = 7,900 μs。可运行等待为 (8,260,000 − 8,060,000) ÷ 1,000 = 200 μs。两次上核区间合计 300 μs，其中可能包含中断开销。三者都在这次调用内部。</p>
+      <details>
+        <summary>一次调用中多次睡眠，如何避免重复累计？</summary>
+        <p>按线程代次和调用序号在本机归并事件，再按单调时刻排序。切出时打开一个离核区间，只取区间内第一个有效唤醒，切回时结算并关闭。仍可运行的切出直接从切出点累计排队。每个区间只结算一次。</p>
+        <p>若切出和切回完整、只缺中间唤醒，可保留离核总时长。若切换本身也可能缺失、时序反转或同一时刻顺序不明，只保留可信的入口至退出耗时。不能用总和恰好相等证明事件完整。<a href="ebpf.js">查看浏览器回放与分桶源码 ↗</a></p>
+      </details>
+    </section>
+
+    <section id="histogram">
+      <span class="eyebrow">03　/　聚合与误差</span>
+      <h2>漏了一条明细，直方图还可信吗？</h2>
+      <p>把完整调用计数和短窗调度明细分开。内核在配对成功时更新计数。若只丢了输出给用户态的唤醒明细，调用总时长仍然有效。若到窗口结束还没看到退出，则单列为未完成，不能当成一次很快的调用。</p>
+      <div class="lab">
+        <div class="lab-head"><strong>元数据调用耗时分布</strong><small>构造数据 · 与上方回放联动</small></div>
+        <div class="switches" role="group" aria-label="查看哪些线程" hidden>
+          <button type="button" data-worker="all" aria-pressed="true">两个线程</button>
+          <button type="button" data-worker="17" aria-pressed="false">仅 T17</button>
+          <button type="button" data-worker="31" aria-pressed="false">仅 T31</button>
+        </div>
+        <div class="summary" aria-live="polite">
+          <div><span>已完成 / 未完成</span><strong id="counts">21 / 0</strong></div>
+          <div><span>样本 P95 所在区间</span><strong id="interval">[2048, 4096) μs</strong></div>
+          <div><span>按原始事件排序核对</span><strong id="exact">3,400 μs</strong></div>
+        </div>
+        <div id="bars" aria-label="各时间桶的调用次数"></div>
+        <p class="hint" id="status">默认样本按耗时排序，第 20 笔落在桶 12。启用 JavaScript 可以查看分布。</p>
+        <details>
+          <summary>展开全部合成耗时，手算第几个样本</summary>
+          <div id="raw">
+            <p>T17（ns）　740，850，1000，12000，15999，18000，28000，32000，2100000，8400000（回放）</p>
+            <p>T31（ns）　620，1300，2000，4900，9999，16000，23000，37000，45000，2700000，3400000</p>
+          </div>
+          <p>把完整样本从小到大排列，第 ⌈0.95 × N⌉ 个值是这里采用的 P95。直方图只能界定它所在的桶。样本量很小时，P95 可能正好等于最大值。</p>
+        </details>
+      </div>
+      <h3>跨 CPU 配对，按 CPU 累计</h3>
+      <div class="algorithm">
+        <pre aria-label="内核聚合伪代码"><code>key = (attempt, cgroup, tid, generation)
+enter → shared_start[key] = now_ns
+
+exit  → start = take(shared_start, key)
+if missing(start) or now_ns &lt; start:
+    unmatched += 1
+    return
+us = (now_ns - start) // 1000
+slot = min(32, bit_length(us))
+hist_cpu[thread_slot][slot] += 1</code></pre>
+        <div>
+          <p><strong>伪代码中的 take 表示查找、复制并删除。</strong> 每个线程同一时刻只跟踪一种同步调用。<a href="https://docs.kernel.org/bpf/map_hash.html">共享哈希表</a>保存入口，重复入口、插入失败和未匹配退出分别计数。线程索引在本次窗口内固定，不能直接拿任意 TID 当数组下标。</p>
+          <p>先用整数纳秒相减，再向下取整到微秒。桶 0 是 [0, 1) μs，桶 k 是 [2ᵏ⁻¹, 2ᵏ) μs，最后一桶 32 收纳 ≥ 2³¹ μs。每个 CPU 写自己的 <a href="https://docs.kernel.org/bpf/map_array.html">PERCPU_ARRAY</a>，停止本轮写入后逐桶求和，再计算分位。</p>
+        </div>
+      </div>
+      <p class="note"><strong>明细有成本。</strong> 只在短窗口导出目标线程的调度事件。<a href="https://docs.kernel.org/bpf/ringbuf.html">Ring buffer</a> 预留失败时累加失败数，尽量按线程保留序号。若只能确认整个窗口有缺口，就把对应细分结果降为未知。对照关闭观测、仅计桶、再开明细三轮，报告 CPU 和首批时长的变化。</p>
+      <details>
+        <summary>要给 map 留多少空间？怎样核对丢失率？</summary>
+        <p>假设内核配置了 64 个可能的 CPU，为 32 个线程各留 33 个桶，每个计数用 8 字节。仅计数载荷就是 64 × 32 × 33 × 8 = 528 KiB，另算 map 管理开销、在途表和明细缓冲。超过线程槽位的调用单独计数，避免拿另一个线程的槽位覆盖。</p>
+        <p>停止接收新入口，给已开始的调用留出收尾时间。核对成功登记数是否等于完成数、仍在途数与被清理的异常数之和。明细预留失败率单独用失败数除以预留尝试数。完成调用的计数若也对不上，就先查配对逻辑，不报告分位改善。</p>
+      </details>
+    </section>
+
+    <section id="verify">
+      <span class="eyebrow">04　/　反证与修复</span>
+      <h2>怎样把“共享盘慢”变成可推翻的假设？</h2>
+      <p>固定同一节点、镜像版本、数据清单、样本顺序、CPU 配额和启动方式。先固定 2 个 worker，只换依赖所在位置，训练数据始终留在共享盘。每组分别重复冷启动和预热启动，记录缓存条件。再固定依赖位置，把并发度从 2 调到 8。</p>
+      <div class="choices">
+        <article><small>假设 A　/　依赖元数据</small><h3>导入更快，首批也变快吗？</h3><p>把同版本依赖预置在节点本地，核对导入窗口的调用次数、长尾桶和最晚就绪的 worker。如果调用变快而首批不动，转查样本解码与批次返回顺序。若两者都改善，再考虑镜像分层和本地缓存。</p></article>
+        <article><small>假设 B　/　CPU 排队</small><h3>醒了却没有 CPU 可用？</h3><p>对照可运行等待和同一窗口 <a href="https://docs.kernel.org/admin-guide/cgroup-v2.html#cpu">cpu.stat</a> 中的限流次数及时间增量。分别试验减少并发、限制解码线程、调整 CPU 配额。组级限流时间和单线程等待可能重叠，不能相加。</p></article>
+        <article><small>假设 C　/　等待传递</small><h3>主进程等到的究竟是哪一批？</h3><p>对齐批次序号、worker 完成时刻与父进程取回时刻。多个 worker 同时等了 1 秒，不代表首批晚了好几秒。若批次已就绪，检查有序交付、进程间传递和固定内存阶段。</p></article>
+      </div>
+      <p class="note"><strong>启动方式单独验证。</strong> 当时比较过 spawn 和 fork。父进程若已启动后台线程或初始化加速器，直接 fork 有风险。子进程要使用 CUDA 时，按 <a href="https://docs.pytorch.org/docs/2.15/notes/multiprocessing.html">PyTorch 多进程约束</a>选用 spawn 或 forkserver。持久化 worker 主要减少后续轮次的重建，不能消除第一次冷启动。</p>
+      <h3>验收时回到训练者的时钟</h3>
+      <p>同一配置报告尝试数、成功率、超时下界、首批和首步分布，再看预热后的每步数据等待、有效样本吞吐和 GPU 空闲段。核对样本覆盖、随机种子、重复与漏读，以及训练数值。对未结束的长调用单列已等待时间，避免只统计成功样本让尾部看起来更短。</p>
+      <div class="refs-local">
+        <a href="cluster.html#observability">← 回到集群排障记录</a>
+        <a href="node-runtime.html#runtime">拆解容器启动时间 →</a>
+        <a href="fusion.html">下一篇 · 壁仞融合算子排障 →</a>
+      </div>
+    </section>
+    <footer><a href="debugging.html">← 全部排障案例</a><a href="#top">回到开头 ↑</a></footer>
+  </main>
+</body>
+</html>

@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="theme-color" content="#060a0f" />
     <meta name="description" content="千卡训练中的算子精度排查，从在线 Softmax 内核缺陷、IEEE-754/BF16/FP8 误差界、零同步张量二分到多卡归约与全栈版本矩阵。" />
-    <title>算子精度与版本交付 · 千卡训练手记</title>
+    <title>算子精度与版本交付 · 分布式训练框架</title>
     <link rel="icon" href="../assets/logo.svg" />
     <link rel="stylesheet" href="../assets/deep-dive.css" />
     <style>
@@ -34,16 +34,17 @@
   <body>
     <header class="deep-bar">
       <div>
-        <a class="deep-brand" href="../index.html"><img src="../assets/logo.svg" width="28" height="28" alt="" /> Cluster Notes</a>
-        <nav aria-label="站点导航"><a href="./index.html">工程案例</a><a href="./fabric.html">异构训练</a><a href="./data.html">PB 级数据</a><a href="./speculative.html">推测解码</a></nav>
+        <a class="deep-brand" href="../index.html"><img src="../assets/logo.svg" width="28" height="28" alt="" /> 训练框架</a>
+        <nav aria-label="站点导航"><a href="./index.html">工程案例</a><a href="./fabric.html">异构训练</a><a href="./data.html">PB 级数据</a><a href="https://yunhe12x.github.io/haokun12x.github.io/#training">个人主页 ↖</a></nav>
       </div>
     </header>
     <main class="deep-wrap">
       <article>
         <header class="deep-hero">
           <p class="eyebrow">02 / NUMERICAL CORRECTNESS & FULL-STACK COMPATIBILITY</p>
-          <h1>把精度问题定位到第一个出错的张量</h1>
-          <p class="deep-lead">千卡训练中最危险的事故不是立刻抛出 NaN，而是前向、反向和优化器更新全部正常跑完，损失曲线却在静默漂移。本专题系统拆解在线 Softmax 分块错误、IEEE-754／BF16／FP8 位级合同、零同步张量二分探针、多卡有效 token 分母修复以及异构软件栈版本门禁。</p>
+          <h1>短序列正常，长序列为什么偏了？</h1>
+          <p class="deep-lead">同一份权重，4K 文档通过检查，32K 打包样本却让损失分开。先区分文档之间是否串读、注意力内核是否漏算、各卡是否仍在优化同一个目标。三种情况的修复位置完全不同。</p>
+          <nav class="deep-nav" aria-label="按现象查案例"><a href="fusion.html">换国产卡 · 融合算子寻址 ↗</a><a href="parity.html">换框架 · JAX 与 PyTorch ↗</a><a href="determinism.html">原环境重跑 · GPU 确定性 ↗</a><a href="debugging.html">排障实验室 ↗</a></nav>
           <div class="spec-strip" aria-label="精度工程关键规格">
             <div><small>GOLDEN REFERENCE</small><strong>FP64 / Strict FP32</strong><span>禁用 TF32 · 锁定确定性算法</span></div>
             <div><small>NUMERIC FORMATS</small><strong>BF16 / FP16 / FP8</strong><span>显式约定输入·乘法·累加·传输</span></div>
@@ -53,24 +54,26 @@
         </header>
 
         <div class="callout">
-          <strong>复现口径说明</strong>
-          <p>训练算子精度修复与 NV／PPU 异构软件栈兼容为本平台的实际工程工作范围。下文用长上下文块式注意力构造了一套可手工与程序精确复算的故障案例，用于展示从线上漂移定位到内核两行代码缺陷的完整方法论。</p>
+          <strong>工程范围和实验条件</strong>
+          <p>我参与过 NV／PPU 的算子精度适配。以下把跨块合并错误主动放进一个四位置算例，检查哪种输入能暴露它。步骤、日志和阈值均为构造示例，不能用来判断具体设备的实现。</p>
         </div>
 
         <nav class="deep-nav" aria-label="本页导航">
           <a href="#incident">01 在线 Softmax 复现</a>
-          <a href="#bisect">02 五段二分定位</a>
-          <a href="#dtype">03 位级类型合同</a>
+          <a href="#bisect">02 从输入追到更新</a>
+          <a href="#dtype">03 数值格式与舍入</a>
           <a href="#distributed">04 多卡分母与梯度</a>
-          <a href="#release">05 全栈版本矩阵</a>
+          <a href="#release">05 版本与回退</a>
         </nav>
 
         <section id="incident">
-          <h2>01 · 长上下文换内核，为什么 Loss 没报 NaN 却持续漂移？</h2>
-          <p>典型现场：领域继续训练同时接入 NV 与 PPU，软件栈升级后 4K 短序列与冒烟测试全绿，切到 32K 长序列多文档打包时却出现 <code>+0.08 ~ +0.15</code> 的稳定损失偏移，梯度范数全程有限无任何报错。这种「仅长序列、仅特定分块触发」的静默漂移，极高概率出在<strong>块式注意力（Tiled / Flash Attention）跨块合并统计量</strong>或<strong>非整齐尾块掩码</strong>。</p>
+          <h2>01 · 怎样把跨文档串读和分块合并错误分开？</h2>
+          <p>固定总长度、位置编号和掩码，先把前一篇文档替换成等长的无关内容。如果后一篇的独立预测也变了，先查文档可见性和切分偏移。再用一篇连续文档，保持所有逻辑输入相同，只切换块大小。误差若跟着块边界移动，再比较尾块掩码与跨块合并。</p>
+          <p>做一次相反方向的实验。保持每个块都完整，只让后一个块出现更高的最大值。若此时仍错，单纯的尾部列遗漏无法解释。下面的四个位置足以手算这个差异。</p>
 
           <h3>两个分块、四个 Logit 的最小数学复现</h3>
-          <p>设一个 Query 看到 4 个 Key，分成两个 Tile：Tile 0 的 logit 为 <code>[0, 0]</code>、Value 为 <code>[1, 1]</code>；Tile 1 的 logit 为 <code>[Δ, Δ]</code>、Value 为 <code>[3, 3]</code>。在线 Softmax（Online Softmax）维护行最大值 <code>m</code>、指数分母 <code>l</code> 与未归一化加权分子 <code>n</code>。当第二块把 <code>m</code> 抬高时，旧分母 <code>l</code> 与旧分子 <code>n</code> <strong>必须同时乘以缩放因子 <code>α = exp(m_old − m_new)</code></strong>。若内核实现中漏乘了分子 <code>n</code>，当 <code>Δ > 0</code> 时输出甚至会直接突破 Value 凸包上界 <code>3.0</code>！</p>
+          <p>一个查询可见四个位置。第一块分数为 [0, 0]，值为 [1, 1]。第二块分数为 [Δ, Δ]，值为 [3, 3]。新最大值比旧值高 Δ，旧分子和旧分母都应乘 <code>α = exp(−Δ)</code>。正确输出为 <code>(2α + 6)/(2α + 2)</code>。如果只调整分母，错误输出为 <code>8/(2α + 2)</code>。</p>
+          <p>先把 Δ 设为 0，再试 0.5 和 2。只要 Δ 大于 0 两个结果就会分开，但仅当 Δ 大于 ln(3) 时，错误值才会超过 3。落在允许区间并不足以证明正确。</p>
 
           <figure class="plate">
             <div class="softmax-control">
@@ -88,23 +91,24 @@
 
           <div class="code-block">
             <div class="code-head"><span>TRITON / CUDA KERNEL DIFF</span><span>flash_online_softmax_fix.py</span></div>
-            <pre><code># 块式注意力内循环（每个 KV tile 迭代，累加器 acc / l_i / m_i 必须强制 FP32！）
+            <pre><code># 更新非空分块，m_i、l_i 和 acc 使用 FP32。全掩码行需单独约定。
 m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
 alpha = tl.math.exp2((m_i - m_ij) * LOG2E)      # 缩放系数 α = exp(m_old - m_new)
 p = tl.math.exp2((qk - m_ij[:, None]) * LOG2E)
 l_ij = tl.sum(p, axis=1)
 
 l_i = l_i * alpha + l_ij                        # 分母更新：旧分母已缩放
-- acc = acc + tl.dot(p.to(v.dtype), v)          # [BUG] 漏乘 alpha！当 Δ=0 (短序列/单块) 时完全隐蔽
+- acc = acc + tl.dot(p.to(v.dtype), v)          # [BUG] 漏乘 alpha！旧分子非零且最大值升高时触发
 + acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)  # [FIX] 分子同步缩放，且末尾存 LSE = m_i + log(l_i) 供反向复算
 m_i = m_ij</code></pre>
           </div>
-          <p><strong>为什么常规单测会漏放这个 Bug？</strong> 当 <code>Δ = 0</code>（如全零/均匀初始化测试）或序列短到落入单个 Tile（<code>seq_len ≤ BLOCK_N</code>）时，<code>alpha == 1.0</code>，两条路径完全相等。生产精度单测必须覆盖：递增分布 logit、大动态范围（<code>[-20, +20]</code>）、<code>tile−1 / tile / tile+1</code> 非整齐长度、全掩码行（验证不产生 <code>0/0 = NaN</code> 且反向梯度严格为 0），并用 <strong>Value 凸包不变量 <code>min(V) ≤ O ≤ max(V)</code></strong> 拦截局部越界，避免全局均值误差稀释掉 0.1% 的致命坏点。<a href="https://arxiv.org/abs/1805.02867">Online Softmax 原论文</a> · <a href="https://arxiv.org/abs/2205.14135">FlashAttention 原论文</a></p>
+          <p><strong>改完一行后，怎样找出仍然漏掉的列？</strong> 用完整块和块宽前后各一列的输入，把 V 设成只有末尾有效列为 1 的指示向量。这样输出直接等于那些列的注意力质量。再对全掩码行检查约定的空行结果与梯度。<a href="https://arxiv.org/abs/1805.02867">Online Softmax</a> · <a href="https://arxiv.org/abs/2205.14135">FlashAttention</a></p>
+          <div class="callout"><strong>真实项目中的另一个反例</strong><p>在美的 VLA 推理加速中，动作解码需要覆盖 1,028 列，固定 1,024 列的实现漏掉了最后四列。前 1,024 列仍可独立归一化，概率和检查会放过错误。这和上面的分子漏缩有不同的触发条件。<a href="https://yunhe12x.github.io/haokun12x.github.io/systems/inference/vla.html#tail">看末四列实验与修复 →</a></p></div>
         </section>
 
         <section id="bisect">
-          <h2>02 · 五段正交二分协议：停在第一个偏离参考值的张量</h2>
-          <p>面对千卡上的数值漂移，最忌讳在多机环境下边改超参边猜。固定触发微批和前一步权重，沿计算图按五个边界严格二分：</p>
+          <h2>02 · 误差最先出现在哪个张量？</h2>
+          <p>保存触发微批和更新前的权重。先在<a href="determinism.html">同一环境重复执行</a>，估计自身波动，再对照两条实现。按层缩小范围后，用同一份上游激活重放可疑算子。某层输出误差小，可能只是误差抵消，仍要回查它前面的输入和中间量。</p>
 
           <figure class="diagram-plate">
             <svg viewBox="0 0 960 156" role="img" aria-label="五段数值精度二分定位流水线">
@@ -143,7 +147,7 @@ m_i = m_ij</code></pre>
                 <text x="792" y="62" fill="#eef5fc" font-family="sans-serif" font-size="13" font-weight="700">更新与断点恢复</text>
                 <text x="792" y="84" fill="#9fb5c9" font-size="10">Master W / m / v</text>
                 <text x="792" y="100" fill="#9fb5c9" font-size="10">FP8 amax / RNG 状态</text>
-                <text x="792" y="118" fill="#c7a9ff" font-size="10">门禁：500 步双轨 <0.5%</text>
+                <text x="792" y="118" fill="#c7a9ff" font-size="10">示例：500 步对照</text>
               </g>
               <line x1="180" y1="77" x2="201" y2="77" stroke="#52dfc0" stroke-width="1.6" marker-end="url(#pa-m)"/>
               <line x1="372" y1="77" x2="393" y2="77" stroke="#52dfc0" stroke-width="1.6" marker-end="url(#pa-m)"/>
@@ -153,51 +157,54 @@ m_i = m_ij</code></pre>
             <figcaption><strong>五段数值精度二分定位链路</strong><span>每段严格隔离单一变量；PyTorch SDPA 布尔 mask 中 True 表示参与计算，而 MultiheadAttention key_padding_mask 恰好相反，Stage 1 优先拦截此类语义反转。</span></figcaption>
           </figure>
 
-          <h3>零同步设备端数值探针与首错捕获日志</h3>
+          <h3>离线探针可以取回标量，计时路径应另跑</h3>
+          <p>这个小张量探针把同一设备上的数据转换为 FP64，逐元素比对。<code>.item()</code> 和 <code>.tolist()</code> 可能等待设备完成，还会改变异步时序。先用独立的诊断运行获取异常坐标，再移除探针复测吞吐。仅把低精度结果升精度无法恢复丢失的信息，参考分支要从相同输入独立计算。</p>
           <div class="code-block">
             <div class="code-head"><span>PYTHON / PYTORCH PARITY PROBE</span><span>tensor_parity_probe.py</span></div>
-            <pre><code>@torch.no_grad()
-def compare_tensor_metrics(cand: torch.Tensor, ref_fp64: torch.Tensor, atol=1e-3, rtol=1e-2):
-    """单卡离线二分：将候选输出升精度后与 FP64 黄金参考比对，输出完整误差剖面。"""
-    c = cand.detach().to(torch.float64)
-    r = ref_fp64.detach().to(torch.float64)
+            <pre><code>import torch
+
+@torch.no_grad()
+def compare_tensor_metrics(cand, ref, atol=1e-3, rtol=1e-2):
+    if cand.shape != ref.shape or cand.numel() == 0:
+        raise ValueError("expected same nonempty shape")
+    c = cand.detach().to(dtype=torch.float64, device="cpu")
+    r = ref.detach().to(dtype=torch.float64, device="cpu")
+    finite = torch.isfinite(c) &amp; torch.isfinite(r)
     diff = (c - r).abs()
-    rel = diff / (r.abs() + 1e-12)
-    exceed = diff > (atol + rtol * r.abs())
-    cos = F.cosine_similarity(c.reshape(1, -1), r.reshape(1, -1)).item()
+    bad = ~finite | (diff &gt; atol + rtol * r.abs())
+    first = bad.nonzero()
     return {
-        "max_abs": diff.max().item(),
-        "max_rel": rel.max().item(),
-        "cosine": cos,
-        "exceed_ratio": exceed.float().mean().item(),
-        "nonfinite_cnt": (~torch.isfinite(cand)).sum().item(),
-        "first_bad_idx": exceed.nonzero()[0].tolist() if exceed.any() else None,
+        "first_bad_idx": first[0].tolist() if len(first) else None,
+        "max_abs_finite": diff[finite].max().item() if finite.any() else None,
+        "exceed_ratio": bad.double().mean().item(),
+        "nonfinite_cnt": (~finite).sum().item(),
     }</code></pre>
           </div>
-          <pre><code># 演示探针捕获日志（同一微批在候选内核 vs FP64 参考下自动停在首个超阈张量）
-step=904  microbatch=3  layer=17  head=4  q=2048  backend=ppu_v2.4
+          <pre><code># 上面四个位置的手算记录，Δ = 2，单独对照分子和分母
+input logits=[0,0,2,2] values=[1,1,3,3]
 pre-attention   packing/mask hash 相同   allowed_keys=4
 tile=0          m=0.0  denom=2.000000  weighted_sum=2.000000
 tile=1          m=2.0  denom=2.270671  weighted_sum=8.000000
 reference_fp64  m=2.0  denom=2.270671  weighted_sum=6.270671
-first_mismatch  tensor=weighted_sum  phase=forward  abs_err=1.729329  cos=0.9841</code></pre>
+first_mismatch  tensor=weighted_sum  phase=forward  abs_err=1.729329</code></pre>
+          <p>还要单独检查梯度是否来自正确输入。<a href="fusion.html#proof">SwiGLU 的跨行探针</a>展示了一种前向完全相同、梯度却流向其他 token 的情况。对错误函数求出的梯度也可能通过它自己的数值微分。</p>
           <p>自定义算子除通过单测外，还应纳入 PyTorch <code>torch.library.opcheck</code> 检验 schema、FakeTensor 推导与 autograd 契约，可微算子在 FP64 小张量上运行 <code>torch.autograd.gradcheck</code> 验证解析梯度与有限差分一致。<a href="https://docs.pytorch.org/docs/main/library.html">PyTorch 自定义算子校验文档</a></p>
         </section>
 
         <section id="dtype">
-          <h2>03 · 位级类型合同：把输入、乘法、累加、传输与落盘全部写死</h2>
-          <p>接口签名同样写着 <code>torch.bfloat16</code>，底层不同芯片和库可能采用截然不同的累加器位宽、舍入模式（RNE vs RTZ）、非规格化数处理（Flush-to-Zero）或快速指数近似。工程精度合同必须精确到 IEEE-754 位级参数：</p>
+          <h2>03 · 输出都是 BF16，为什么一次更新后权重不同？</h2>
+          <p>从可手算的数开始。1.0 上方相邻 BF16 数间隔是 1/128。给 1.0 加上 1/512，按最近舍入直接写回 BF16，值仍为 1.0。若每次都保留 FP32 主权重，连续四次再转 BF16 就能看见变化。用这个对照把参数写回的舍入与前向矩阵乘的精度分开。</p>
 
           <div class="table-scroll">
             <table>
-              <caption>训练平台核心数值格式的位级参数、误差界与典型失效签名</caption>
-              <thead><tr><th scope="col">格式</th><th scope="col">位宽 (S/E/M)</th><th scope="col">1.0 处 ULP / 范围</th><th scope="col">高频风险与强制合同项</th></tr></thead>
+              <caption>常见数值格式及应验证的计算路径</caption>
+              <thead><tr><th scope="col">格式</th><th scope="col">位宽 (S/E/M)</th><th scope="col">1.0 处 ULP / 范围</th><th scope="col">怎样验证当前训练配置</th></tr></thead>
               <tbody>
-                <tr><th scope="row">BF16</th><td>1 / 8 / 7</td><td>ULP ≈ <code>7.81×10⁻³</code><br>Max ≈ <code>3.39×10³⁸</code></td><td>动态范围同 FP32 但尾数仅 7 位：<strong>大权重叠加小更新会直接吞没更新量（Swamping）</strong>。合同规定：RMSNorm、Softmax、CE、梯度归约与 AdamW 主权重必须 FP32。</td></tr>
-                <tr><th scope="row">FP16</th><td>1 / 5 / 10</td><td>ULP ≈ <code>9.77×10⁻⁴</code><br>Max = <code>65,504</code><br>Min Normal = <code>6.10×10⁻⁵</code></td><td>极易上溢成 Inf 或下溢归零。合同规定：动态 Loss Scaling 严格锁定 <code>unscale → clip_grad_norm → step</code> 顺序，且全集群同步全局 <code>found_inf</code> 决定统一跳步。</td></tr>
-                <tr><th scope="row">FP8 E4M3</th><td>1 / 4 / 3</td><td>Max = <code>448</code><br>Min Normal = <code>1.56×10⁻²</code></td><td>常用于前向激活与权重。离群激活（Outlier）极易打穿 448 饱和截断；合同锁定按块/按张量缩放粒度、<code>amax_history_len</code>、跨 rank <code>amax</code> 同步域与 Checkpoint 持久化。</td></tr>
-                <tr><th scope="row">FP8 E5M2</th><td>1 / 5 / 2</td><td>Max = <code>57,344</code><br>Min Normal = <code>6.10×10⁻⁵</code></td><td>常用于反向梯度（需要大动态范围容忍梯度跨度）。NV 与 PPU 跨后端传输 FP8 时必须在信封显式声明编码变体与对应 <code>inv_scale</code> 张量。</td></tr>
-                <tr><th scope="row">TF32 (Compute)</th><td>1 / 8 / 10 (内部)</td><td>ULP ≈ <code>9.77×10⁻⁴</code></td><td>存储是 FP32，但 Ampere/Hopper TensorCore 默认静默降精度为 TF32 矩阵乘。严格精度参照路径必须显式关闭 <code>allow_tf32</code>。</td></tr>
+                <tr><th scope="row">BF16</th><td>1 / 8 / 7</td><td>ULP ≈ <code>7.81×10⁻³</code><br>Max ≈ <code>3.39×10³⁸</code></td><td>检查累加器和参数写回的 dtype。先对照 FP32 主权重与归约状态，再逐项恢复低精度，记录显存代价。</td></tr>
+                <tr><th scope="row">FP16</th><td>1 / 5 / 10</td><td>ULP ≈ <code>9.77×10⁻⁴</code><br>Max = <code>65,504</code><br>Min Normal = <code>6.10×10⁻⁵</code></td><td>检查上溢或下溢。动态 Loss Scaling 严格锁定 <code>unscale → clip_grad_norm → step</code> 顺序，且全集群同步全局 <code>found_inf</code> 决定统一跳步。</td></tr>
+                <tr><th scope="row">FP8 E4M3FN</th><td>1 / 4 / 3</td><td>Max = <code>448</code><br>Min Normal = <code>1.56×10⁻²</code></td><td>常用于前向激活与权重。离群激活（Outlier）极易打穿 448 饱和截断；记录按块/按张量缩放粒度、<code>amax_history_len</code>、跨 rank <code>amax</code> 同步域与 Checkpoint 持久化。</td></tr>
+                <tr><th scope="row">FP8 E5M2</th><td>1 / 5 / 2</td><td>Max = <code>57,344</code><br>Min Normal = <code>6.10×10⁻⁵</code></td><td>常用于反向梯度（需要大动态范围容忍梯度跨度）。NV 与 PPU 跨后端传输 FP8 时需在消息头写明编码变体与对应 <code>inv_scale</code> 张量。</td></tr>
+                <tr><th scope="row">TF32 (Compute)</th><td>1 / 8 / 10 (内部)</td><td>ULP ≈ <code>9.77×10⁻⁴</code></td><td>FP32 存储不决定矩阵乘的计算路径。显式核对当前版本的 TF32 设置和实际分派，并对比严格 FP32 的结果。</td></tr>
               </tbody>
             </table>
           </div>
@@ -205,43 +212,45 @@ first_mismatch  tensor=weighted_sum  phase=forward  abs_err=1.729329  cos=0.9841
         </section>
 
         <section id="distributed">
-          <h2>04 · 单卡算对以后，严查多卡是不是在优化同一个目标函数</h2>
-          <p>最隐蔽的多卡精度 Bug 往往与硬件无关，而是<strong>变长样本下的损失归约分母算错</strong>：设 Rank 0 有 90 个有效 token、每个 loss 为 <code>0.2</code>；Rank 1 有 10 个有效 token、每个 loss 为 <code>1.0</code>。如果每卡各自求 <code>mean</code> 再由 DDP 取平均，得到 <code>(0.2 + 1.0) / 2 = 0.60</code>；而真正的全局逐 token 平均是 <code>(90×0.2 + 10×1.0) / 100 = 0.28</code>——相差超过 2 倍，短样本的梯度权重被静默放大了 9 倍！</p>
+          <h2>04 · 两卡平均损失为什么从 0.28 变成了 0.60？</h2>
+          <p>在一个独立例子中，副本 A 有 90 个有效目标，平均损失 0.2。B 只有 10 个，平均损失 1.0。每卡先算均值再按卡平均得到 0.60，拼接整批则为 (90 × 0.2 + 10 × 1.0) / 100 = 0.28。前一种方法把 B 中的每个目标赋予 A 中单个目标的 9 倍权重，相对正确的全局等权方案则为 5 倍。</p>
+          <p>把所有输入移回单卡按同样的两段切开，若偏差仍出现，先查分母。<a href="training-101.html#gradient">另一个可调算例</a>甚至会让更新方向反转。</p>
 
           <div class="plate">
             <p><strong>全局精确目标函数</strong> <code>L_global = Σ(local_loss_sum) / Σ(local_valid_tokens)</code></p>
-            <p>在 DDP 默认对梯度执行 <code>ALLREDUCE_AVG</code>（即自动除以数据并行度 <code>D</code>）时，每个 rank 应对 <code>D × local_loss_sum / total_valid_tokens</code> 执行反向传播，并在多微批梯度累积时使用<strong>整个更新步的全局有效 token 总数</strong>作为分母，彻底消除短样本偏置与空微批 <code>0/0 = NaN</code>。</p>
+            <p>假设 DDP 默认按 D 个副本平均梯度，所有 rank 参与相同次数的反向传播，并且外部框架没有再除以累积步数。每个微批对 <code>D × local_loss_sum / total_valid_tokens</code> 做反向。分母覆盖整个更新步，按未忽略的移位标签统计。</p>
           </div>
 
           <div class="code-block">
             <div class="code-head"><span>PYTHON / MULTI-RANK PARITY</span><span>global_token_weighted_loss.py</span></div>
-            <pre><code># 单卡 vs 同构多卡 vs NV/PPU 异构多卡梯度等价性标准实现
-local_tokens = torch.tensor(sum((mb["labels"][:, 1:] != -100).sum() for mb in microbatches),
-                            device=device, dtype=torch.int64)
-global_tokens = local_tokens.clone()
-dist.all_reduce(global_tokens, op=dist.ReduceOp.SUM, group=dp_group)
-
-dp_size = dist.get_world_size(dp_group)
-denom = global_tokens.clamp_min(1).to(torch.float32)
-
-for mb in microbatches:
-    logits = model(mb["input_ids"])  # 交叉熵内部强制 FP32 累加
-    loss_sum = F.cross_entropy(logits[:, :-1].float().reshape(-1, V),
-                               mb["labels"][:, 1:].reshape(-1),
-                               ignore_index=-100, reduction="sum")
-    (loss_sum * (dp_size / denom)).backward()  # 与 DDP 默认 1/dp_size 严格抵消</code></pre>
+            <pre><code># 单个更新步。microbatches 是已在同一设备上的非空批次列表。
+counts = [(mb["labels"][:, 1:] != -100).sum() for mb in microbatches]
+denom = torch.stack(counts).sum()
+dist.all_reduce(denom, op=dist.ReduceOp.SUM, group=dp_group)
+optimizer.zero_grad(set_to_none=True)
+if denom.item() != 0:
+    weight = dist.get_world_size(dp_group) / denom.float()
+    for mb in microbatches:
+        logits = model(mb["input_ids"])  # 示例模型直接返回 logits
+        loss_sum = F.cross_entropy(
+            logits[:, :-1].float().reshape(-1, logits.size(-1)),
+            mb["labels"][:, 1:].reshape(-1),
+            ignore_index=-100, reduction="sum")
+        (loss_sum * weight).backward()
+    optimizer.step()
+# 全局空监督时全组跳过更新，也不推进学习率调度器。</code></pre>
           </div>
           <p>上线前必跑「同一批变长样本：1 卡累积 vs 8 卡同构 vs 异构多卡」单步更新对照，还原分片后核对梯度、FP32 主权重、AdamW 一阶/二阶动量、学习率以及断点恢复首步输出，并显式覆盖<strong>单微批全 -100 空监督、单卡梯度溢出、尾批不足整倍数</strong>三类极端场景。<a href="https://docs.pytorch.org/docs/stable/notes/ddp.html">PyTorch DDP 梯度平均机制</a> · <a href="https://docs.pytorch.org/docs/main/notes/amp_examples.html">AMP 裁剪与累积</a></p>
         </section>
 
         <section id="release">
-          <h2>05 · 全栈版本矩阵：把兼容验证做到实际分派与回滚</h2>
-          <p>任何跨厂商训练平台若只锁定 <code>requirements.txt</code> 必然踩坑。真正决定数值和稳定性的全栈指纹必须覆盖从容器镜像到 NIC 固件的每一层，并配合严格灰度发布顺序。</p>
+          <h2>05 · 换版本后，应该回退哪一个组件？</h2>
+          <p>先确认两次运行实际命中了什么内核，再对照编译器、运行时与设备。若跨框架迁移，先核对轴顺序、随机输入和更新规则。<a href="parity.html">用 JAX 与 PyTorch 对照拆解迁移差异 →</a></p>
 
           <div class="table-scroll">
             <table>
               <caption>全栈版本兼容性分层验证与取证矩阵</caption>
-              <thead><tr><th scope="col">软件/硬件层</th><th scope="col">最小门禁验证</th><th scope="col">失败必留现场证据</th></tr></thead>
+              <thead><tr><th scope="col">软件/硬件层</th><th scope="col">最小验证步骤</th><th scope="col">失败必留现场证据</th></tr></thead>
               <tbody>
                 <tr><th scope="row">驱动 / SDK / 固件</th><td>枚举设备与拓扑，校验目标 dtype、P2P/RDMA 能力与 stream/event 语义，加载并运行真实核心算子（拦截较新 PTX 在老驱动上 JIT 失败）。</td><td>设备算力代号、动态库真实 <code>dlopen</code> 路径、驱动/OFED 版本、JIT 编译报错日志。</td></tr>
                 <tr><th scope="row">框架 / 编译器 / 算子</th><td>按卡型、layout、dtype、<code>tile±1</code> 形状打点；分别测 eager 与 <code>torch.compile</code> 模式下的前/反向与非连续张量。</td><td>算子构建 SHA、实际命中的内核分派名、最小复现输入与误差分布直方图。</td></tr>
@@ -255,18 +264,16 @@ for mb in microbatches:
             <summary>附录 · 严格精度复现环境变量与版本指纹模板</summary>
             <div class="code-block" style="margin-top:12px">
               <div class="code-head"><span>ENV / DETERMINISTIC BISECT</span><span>strict_parity_env.sh</span></div>
-              <pre><code># 仅用于离线单卡/小规模精度二分（生产训练为吞吐可放开部分非确定性原子加，但须先过 500 步双轨门禁）
+              <pre><code># 离线对照示意。先核实 CUDA / cuBLAS 版本与工作区要求。
 export CUBLAS_WORKSPACE_CONFIG=:4096:8
-export TORCH_ALLOW_TF32_CUBLAS_OVERRIDE=0
-export NVIDIA_TF32_OVERRIDE=0
-export NVTE_ALLOW_NONDETERMINISTIC_ALGO=0
-export FLASH_ATTENTION_DETERMINISTIC=1
-export PYTHONHASHSEED=42</code></pre>
+export PYTHONHASHSEED=42
+# Python 中另行固定各随机源，检查确定性算法与 TF32 设置。
+# 固定哈希种子本身不会固定模型随机数。</code></pre>
             </div>
           </details>
 
           <h3>上线与回退次序</h3>
-          <p>升级一次只变更单一软件层，按「单卡 FP64 二分 → 单节点多卡 → 同构多节点 → 含 NV/PPU 跨厂商边界的 500 步双轨回归 → 全集群放量」五级阶梯推进，正确性过线后再接收性能收益。一旦线上触发精度异常，立即在进程组一致切回已签名镜像与算子版本，冻结受污染的 checkpoint 发布，回退至最近一个通过完整数值审计的原子快照恢复长跑。</p>
+          <p>把上一个已通过的镜像和最小样本一起保存。先做单算子和一次完整更新，再做同构、跨域和中断恢复对照。若新版本只在跨域路径失败，暂停该路径的发布，保留可疑快照用于诊断，从最近一个验证过的更新边界恢复。吞吐比较放在关闭诊断探针之后。</p>
         </section>
 
         <nav class="next-chapters" aria-label="相关阅读">
@@ -276,7 +283,7 @@ export PYTHONHASHSEED=42</code></pre>
         </nav>
       </article>
     </main>
-    <footer><div class="deep-wrap"><span>02 / Numerical Correctness & Full-Stack Parity</span><a href="../index.html">返回千卡训练手记</a></div></footer>
+    <footer><div class="deep-wrap"><span>02 / Numerical Correctness & Full-Stack Parity</span><a href="../index.html">返回分布式训练框架</a></div></footer>
     <script>
       const gapInput = document.getElementById('logit-gap')
       const gapValue = document.getElementById('gap-value')

@@ -56,40 +56,40 @@ function initSystemMap() {
       'Checkpoint',
       '统一封装模型权重、FP32 优化器状态、GradScaler / FP8 amax 历史、逐 rank RNG 与精确数据消费水位。先完成 GPU→Pinned Host 同步拷贝（防更新撕裂），再交后台刷盘与权重发布。',
       '供评测和发布读取',
-      'global_step, policy_version, dcp_metadata, weight_sha256, schema_rev',
+      'global_step, snapshot_id, dcp_metadata, weight_sha256, schema_rev',
       'resume',
       '权重、优化器与数据游标严格同代；支持改变 DP 度时的 DCP 重分片',
       '连续 vs 恢复样本 ID 100% 匹配 · 恢复耗时 < 90 s',
     ],
     [
-      '打分回放',
-      'Replay',
-      '异步执行规则校验器/奖励模型，严格区分正常完成、超时与截断。使用基于信用额度的有界队列施加背压，并监控按长度分桶的轨迹滞后，避免长思维链被版本过滤系统性清洗。',
+      '语料配比',
+      'Mixture',
+      '将领域样本和通用语料的配比转换为有效 token 预算。按文档篇数混合时，长度更大的来源会获得额外权重。每次调整都生成独立的配比版本。',
       '交给组批器',
-      'trajectory_id, reward, scorer_ver, policy_version, policy_lag, response_mask',
-      'rollout',
-      '轨迹携带不可变生成版本号与完整响应掩码；拒绝无界积压',
-      'policy_lag p95 ≤ 阈值 · 长短轨迹保留比无偏',
+      'source_id, mixture_version, token_quota, length_buckets',
+      'packing',
+      '按来源统计打包后参与损失计算的 token，保证文档注意力隔离',
+      '监控实际领域占比和目标配额的偏差，按长度区间拆分',
     ],
     [
-      '策略采样',
-      'Rollout',
-      '经 NCCL/IPC 权重热同步接收已确认发布的策略，可选挂载 EAGLE-3 / MTP 草稿模型做推测解码。落盘与训练端采样定义完全一致的逐 token 行为概率，支持半程暂停分段版本标注。',
-      '交给评分与回放模块',
-      'request_id, policy_version, prompt_ids, response_ids, behavior_logp[]',
-      'rollout',
-      '零滞后同权重 logp 偏差 p99 < 1.5e-2；草稿拒绝立刻回滚临时 KV 块',
-      'p95 ITL 达标 · 推测接受前缀 > 拐点阈值',
+      '窗口选择',
+      'Curriculum',
+      '根据短文回归和长文评测结果决定是否进入下一个长度档。先固定语料配比，单独改变长度，以便识别扩展窗口带来的影响。',
+      '交给配比与分桶模块',
+      'context_length, max_pairs, cp_degree, global_token_budget',
+      'context',
+      '扩展窗口时记录每一步的输入预算，重新检查单卡激活和梯度累积',
+      '各流水线级的峰值显存、有效吞吐、分桶后位置对数的尾差',
     ],
     [
-      '评测发布',
+      '回归评测',
       'Evaluation',
-      '在锁定版本的黄金评测集、同一聊天模板与解码参数下比对候选策略与基线。校验通过后向采样集群原子推送版本清单，仅在所有 Rollout 实例返回权重指纹 ACK 后开放流量。',
-      '交给采样器',
-      'policy_version, release_manifest, weights_uri, tokenizer_hash, template_hash',
-      'sft-loss',
-      '训推共用同一份模板与停止符契约；灰度回退仅在已提交边界切换',
-      '复述率 / EOS 截断异常归零 · 回归集无显著掉点',
+      '对已提交的检查点同时做通用语料与领域语料的损失评测。按输入长度和关键信息位置拆开统计检索命中率，再与同一份起始检查点比较。',
+      '用于下一轮窗口决策',
+      'checkpoint_id, eval_manifest, validation_loss, retrieval_by_position',
+      'hetero-sync',
+      '固定分词器、语料与评测协议，区分领域适应和精度漂移',
+      '分桶检索结果、通用验证集损失及混训与同构参考路径的差异',
     ],
   ]
   const system = document.querySelector('#system')
@@ -113,7 +113,7 @@ function initSystemMap() {
   }
   nodes.forEach(([title, tag], i) => {
     const button = document.createElement('button')
-    button.className = i >= 6 ? 'online' : ''
+    button.className = i >= 6 ? 'feedback' : ''
     button.innerHTML = `${title}<small>${tag}</small>`
     for (const dir of edges[i].split(' ').filter(Boolean)) {
       const edge = document.createElement('span')
@@ -137,4 +137,5 @@ function initSystemMap() {
     if (e.target.closest('#reader a[href="#architecture"]')) switchView(false)
   })
   inspect(4)
+  return () => switchView(false)
 }

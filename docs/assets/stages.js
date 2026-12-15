@@ -1,4 +1,4 @@
-// Small projections for the three stages, drawn in their respective ink colors.
+// Small projections for the two stages, drawn in their respective ink colors.
 ;(() => {
   function illustrate(target, draw) {
     const canvas = document.createElement('canvas')
@@ -73,35 +73,5 @@
       path([grid(-s, s, z - 3), grid(s, s, z - 3), grid(s, -s, z - 3)], 0.55, 0, 0.7, false)
     }
     path([grid(-17, 0, 36), grid(0, -17, 36), grid(17, 0, 36), grid(0, 17, 36)], 1, 0.55)
-  })
-
-  illustrate(document.querySelector('.post'), ({ path, dot }) => {
-    // Project a torus rotated about two axes.
-    function project(u, v) {
-      const r = 46 + 19 * Math.cos(v)
-      const x = r * Math.cos(u),
-        y = r * Math.sin(u),
-        z = 19 * Math.sin(v)
-      const a = 0.62 * y - 0.78 * z
-      return [x * 0.86 + a * 0.51, a * 0.86 - x * 0.51]
-    }
-    const angle = (i, n) => (i * 2 * Math.PI) / n
-    for (let i = 0; i < 40; i++) {
-      const u = angle(i, 40)
-      const ring = Array.from({ length: 40 }, (_, k) => project(u, angle(k, 40)))
-      path(ring, 0.48 + 0.25 * Math.sin(u), 0, 1.05)
-      if (i % 4 === 0) dot(ring[0], 2.1)
-    }
-    for (let i = 0; i < 12; i++) {
-      path(
-        Array.from({ length: 90 }, (_, k) => project(angle(k, 90), angle(i, 12))),
-        0.4,
-        0,
-        0.75,
-      )
-    }
-    for (let i = 0; i < 9; i++) {
-      dot(project(angle(i, 9), Math.PI), 1.45)
-    }
   })
 })()

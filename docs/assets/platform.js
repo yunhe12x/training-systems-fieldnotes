@@ -2,7 +2,6 @@ const links = {
   fabric: ['异构训练与 DeepSpeed 优化', 'fabric.html'],
   precision: ['全栈版本与算子精度', 'precision.html'],
   data: ['PB 级数据供给', 'data.html'],
-  speculative: ['草稿模型与推测解码', 'speculative.html'],
 }
 
 const workloads = {
@@ -18,7 +17,7 @@ const workloads = {
     [
       '同构域执行',
       'Trainer',
-      '高频 TP 组锁定单机 NVLink / PPU 机内高速域，跨域边界收敛至 PP 级间或分层 ReduceScatter 网关。按反向就绪序静态分配连续梯度桶，开启 CUDA_DEVICE_MAX_CONNECTIONS=1 保障计算/通信重叠。',
+      '高频 TP 组锁定单机 NVLink / PPU 机内高速域，跨域边界收敛至 PP 级间或分层 ReduceScatter 网关。按反向就绪序静态分配连续梯度桶，用计算流和通信流的事件时间线验证有效重叠。',
       'rank_map · precision_policy · collective_plan · static_grad_buckets',
       'step p99/p50 ≤ 1.08 · num_alloc_retries = 0 · 0 次静默回退 TCP',
       'fabric',
@@ -26,7 +25,7 @@ const workloads = {
     [
       '检查点提交',
       'Checkpoint',
-      '在 optimizer.step() 清空梯度后同步拷贝至 Pinned Host（防异步更新撕裂），打包 DCP 模型/FP32 优化器分片、GradScaler/FP8 amax、逐 rank RNG 与精确已消费槽位，两阶段原子发布清单。',
+      '在执行 optimizer.step() 并显式清空梯度后同步拷贝至 Pinned Host（防异步更新撕裂），打包 DCP 模型/FP32 优化器分片、GradScaler/FP8 amax、逐 rank RNG 与精确已消费槽位，两阶段原子发布清单。',
       'update_id · optimizer shards · consumed_cursor · rng_states',
       '连续 vs 恢复样本 ID 100% 匹配 · 写盘限速不挤占训练读流',
       'data',
@@ -34,9 +33,9 @@ const workloads = {
     [
       '对照与验收',
       'Gate',
-      '锁定相同数据快照与扣除 padding 的有效 token 总数，在同构 NV 拓扑对比调优后的 DeepSpeed 基线；NV/PPU 混训按明确分母（硬件峰值/固定布局关键路径）核算 82% 理论上限并留存 500 步稳态窗口。',
+      '锁定相同数据快照与扣除 padding 的有效 token 总数，在同构 NV 拓扑对比调优后的 DeepSpeed 基线；NV/PPU 混训按固定布局的理想关键路径耗时和实测步时之比计算效率，另列硬件峰值利用率。',
       'effective_tokens/s · p99 step · peak memory · loss parity',
-      '稳定窗 + 整作业有效吞吐双口径 · 单卡 OOM 30s 内干净收敛',
+      '稳定窗 + 整作业有效吞吐双口径 · 异常退出后检查点可恢复',
       'fabric',
     ],
   ],
@@ -72,40 +71,6 @@ const workloads = {
       'length_bucket · effective_tokens · grouped_eval · reshard_audit',
       '各长度档无显存尖刺 · 恢复后首步梯度与连续路径一致',
       'data',
-    ],
-  ],
-  post: [
-    [
-      '权重发布',
-      'Release',
-      'SFT 或上一轮 RL 策略通过黄金评测集后，生成不可变发布清单（绑定目标权重、草稿工件、分词器与模板 SHA-256），经 NCCL/IPC 权重桶热同步推送至采样端并等待全实例指纹 ACK。',
-      'target_revision · draft_revision · tokenizer_hash · template_hash',
-      '训推共用同一份模板代码 · 灰度回退仅在已提交 token 边界切换',
-      'speculative',
-    ],
-    [
-      '目标验证',
-      'Rollout',
-      '草稿模型提出 k 个候选或树状候选，目标模型单次前向并行验证并按 min(1, p/q) 接受或从归一化残差分布重采样。拒绝后缀立即回滚 PagedAttention 临时 KV 块，落盘精确行为概率与策略版本。',
-      'accepted_tokens · behavior_logp · policy_version · kv_commit_len',
-      '零滞后同权重 logp 偏差 p99 < 1.5e-2 · 贪心路径比特级一致',
-      'speculative',
-    ],
-    [
-      '轨迹消费',
-      'Learner',
-      '评分端显式区分超时、截断与业务错误并记录 scorer_version。Replay 使用基于信用额度的有界队列施加背压，配合长度分桶或 Partial Rollout，避免硬版本过滤系统性清洗长思维链。',
-      'reward_version · response_mask · policy_age · credit_window',
-      '长短轨迹入训长度分位无偏 · KL / clip_fraction 曲线平滑',
-      '../index.html#note/rollout',
-    ],
-    [
-      '生成与学习验收',
-      'Gate',
-      '对照无草稿基线按并发区间扫频，观测 Roofline 算力拐点下的 p95 TTFT、ITL、每 token 均时、有效进入梯度更新的轨迹 goodput，以及固定评测集 pass@1 与停止符收敛率。',
-      'p95 TTFT/ITL · learner_goodput · dropped_trajectories · eos_rate',
-      '高并发自动熔断回退普通解码 · 复述与无限生成率归零',
-      'speculative',
     ],
   ],
 }
@@ -160,7 +125,7 @@ const detail = document.querySelector('#flow-detail')
 const workloadButtons = [...document.querySelectorAll('#workloads button')]
 function showStep(key, index) {
   const [title, , text, contract, slo, chapter] = workloads[key][index]
-  const [label, href] = links[chapter] || ['策略版本排障手记', chapter]
+  const [label, href] = links[chapter]
   detail.innerHTML = `<strong>${title}</strong><p>${text}</p>
     <div class="flow-meta">
       <div><small>INTERFACE CONTRACT</small><code>${contract}</code></div>

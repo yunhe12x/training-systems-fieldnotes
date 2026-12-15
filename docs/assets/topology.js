@@ -19,12 +19,13 @@ function initTopology() {
   const names = { TP: '张量并行', PP: '流水线并行', CP: '上下文并行', DP: '数据并行' }
   const descriptions = {
     TP: '同一层的 QKV / MLP 权重按行列切分，每层前向反向各触发 2 次高频率 AllReduce（开序列并行时为 AllGather + ReduceScatter）。强约束留在单机 8 卡 NVLink 域内，避免跨机网卡成为硬瓶颈。',
-    PP: '将 Transformer 层连续切分到相邻 stage，仅在阶段边界走 P2P 激活/梯度传输。1F1B 调度下 Stage 0 需缓存最多 PP 个在途微批激活，且须用足够大的微批数 M 稀释 (PP−1)/M 气泡。',
+    PP: '将 Transformer 层连续切分到相邻 stage，仅在阶段边界走 P2P 激活/梯度传输。1F1B 调度下 Stage 0 需缓存最多 PP 个在途微批激活，且须用足够大的微批数 M 降低理想均衡下的空闲占比 (PP−1)/(M+PP−1)。',
     CP: '沿序列长度切分超长上下文，采用 Zig-Zag 均衡切块保证下三角因果注意力 FLOPs 均等；通过 Ring P2P 双缓冲异步交换远端 K/V，以带宽换取线性下降的激活显存。',
-    DP: '各独立数据副本处理不同微批，反向按梯度桶执行 ReduceScatter / AllReduce。ZeRO-1 将 12Ψ FP32 优化器状态均摊至 DP 组；固定全局批量时，DP 缩减须按反比提高梯度累积步数。',
+    DP: '各独立数据副本处理不同微批，反向按梯度桶执行 ReduceScatter / AllReduce。本示例将 FP32 主权重与优化器状态在 DP × CP 间分片。保持每微批序列数和全局批量时，DP 减半就要把梯度累积次数翻倍。',
   }
   const defaults = { TP: 8, PP: 4, CP: 2 }
-  let config = { ...defaults },
+  let globalBatch = 256,
+    config = { ...defaults },
     axis = 'TP'
   const grid = document.querySelector('#grid'),
     rank = document.querySelector('#rank')
@@ -82,14 +83,15 @@ function initTopology() {
     document.querySelector('#members').textContent = `${group.length} 张卡 · ${nodes} 台节点`
     if (telemetry) {
       // Reference 70B Dense (Ψ=70e9) in BF16 weights (2Ψ) + BF16 grads (2Ψ) + FP32 AdamW ZeRO-1 (12Ψ/DP_total)
-      const psi = 70
+      const psi = 70e9 / (1024 ** 3) // Convert parameter counts × bytes to GiB.
       const zeroShard = DP * CP
       const weightGb = (2 * psi) / (TP * PP)
       const gradGb = (2 * psi) / (TP * PP)
       const optGb = (12 * psi) / (TP * PP * zeroShard)
       const stateGb = weightGb + gradGb + optGb
-      // Reference 1F1B bubble assuming Global Batch = 256 microbatches (M = max(1, 256 / DP))
-      const microbatches = Math.max(1, Math.round(256 / DP))
+      // With one sequence per microbatch every DP rank needs an integer number of microbatches.
+      const microbatches = globalBatch / DP
+      const feasible = Number.isInteger(microbatches)
       const bubblePct = PP === 1 ? 0 : ((PP - 1) / (microbatches + PP - 1)) * 100
       const busFactor = group.length <= 1 ? 0 : (2 * (group.length - 1)) / group.length
       const domainNote =
@@ -102,13 +104,13 @@ function initTopology() {
             : axis === 'CP'
               ? `激活按 1/${CP} 分摊 · Ring K/V`
               : `Ring BusBW 系数 ${busFactor.toFixed(2)}×`
-      telemetry.innerHTML = `<div class="tele-head">70B 参考模型工程核算 <small>BF16 + ZeRO-1 · GBS=256</small></div>
+      telemetry.innerHTML = `<div class="tele-head">70B 参考模型工程核算 <small>BF16 + ZeRO-1 · GBS=${globalBatch}</small></div>
         <div class="tele-grid">
           <div><span>单卡模型态</span><strong>${stateGb.toFixed(1)} GiB</strong></div>
-          <div><span>1F1B 气泡</span><strong>${bubblePct.toFixed(1)}%</strong></div>
-          <div><span>每副本累积</span><strong>${microbatches} μB</strong></div>
+          <div><span>1F1B 气泡</span><strong>${feasible ? bubblePct.toFixed(1) + '%' : '—'}</strong></div>
+          <div><span>每副本累积</span><strong>${feasible ? microbatches + ' μB' : '批量小于 DP'}</strong></div>
           <div><span>${axis} 域状态</span><strong>${domainNote}</strong></div>
-        </div>`
+        </div><p>每微批 1 条序列，模型态按均匀切层、优化器状态在 DP × CP 间分片估算，不含激活与通信缓存。${feasible ? '' : '请减少 DP 或增大全局序列数。'}</p>`
     }
     params
       .querySelectorAll('button')
@@ -136,9 +138,16 @@ function initTopology() {
   }
   document.querySelector('#reset').onclick = () => {
     config = { ...defaults }
+    globalBatch = 256
     axis = 'TP'
     rank.value = 0
     update()
   }
   update()
+  return (shape, batch) => {
+    config = { ...shape }
+    globalBatch = batch
+    axis = 'CP'
+    update()
+  }
 }

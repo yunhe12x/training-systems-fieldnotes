@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#060a0f">
+  <title>一次参数更新，三条源码路径 · 分布式训练框架</title>
+  <meta name="description" content="用多模态与机器人训练场景，对照 Megatron Core、DeepSpeed ZeRO 和 PyTorch FSDP2 从损失归一化到分布式恢复的具体实现。">
+  <link rel="icon" href="../assets/logo.svg">
+  <link rel="stylesheet" href="../assets/deep-dive.css">
+  <link rel="stylesheet" href="source-atlas.css">
+  <script src="source-atlas.js" defer></script>
+</head>
+<body id="top">
+  <header class="deep-bar">
+    <div>
+      <a href="../index.html#frameworks" class="deep-brand"><img src="../assets/logo.svg" width="28" height="28" alt="">返回分布式训练框架</a>
+      <nav aria-label="源码章节">
+        <a href="#trace">源码路径</a><a href="#choose">工程选型</a><a href="#versions">版本</a>
+      </nav>
+    </div>
+  </header>
+  <main class="deep-wrap">
+    <section class="deep-hero">
+      <div class="eyebrow">Training 101　/　Source atlas</div>
+      <h1>一次参数更新，三条源码路径</h1>
+      <p class="deep-lead">同一批图文样本，多卡更新后为什么与单卡结果不同？从损失的分母开始，沿一次反向传播查到通信、优化器和检查点。</p>
+      <p class="intro">下面用多模态与机器人训练场景推演设计选择。算例采用构造输入，源码链接固定到具体提交，各框架单独分析。<a href="training-101.html">从训练公式读起 ↗</a></p>
+    </section>
+    <section id="trace" aria-labelledby="trace-title">
+      <div class="atlas-top">
+        <h2 id="trace-title">沿训练问题查实现</h2>
+        <a id="permalink" href="?framework=megatron#loss">本条固定链接 ↗</a>
+      </div>
+      <nav aria-label="选择训练问题" class="issue-select">
+        <a href="#loss" data-issue="loss" id="loss"><span>01</span>梯度与累积</a>
+        <a href="#shard" data-issue="shard" id="shard"><span>02</span>权重与优化器</a>
+        <a href="#context" data-issue="context" id="context"><span>03</span>长序列与并行</a>
+        <a href="#communication" data-issue="communication" id="communication"><span>04</span>通信时序</a>
+        <a href="#checkpoint" data-issue="checkpoint" id="checkpoint"><span>05</span>检查点与恢复</a>
+      </nav>
+      <div class="atlas-panel">
+        <div class="scenario">
+          <div id="problem" aria-live="polite"></div>
+          <div class="framework-select" role="group" aria-label="对照实现">
+            <button type="button" data-fw="megatron">Megatron Core</button>
+            <button type="button" data-fw="deepspeed">DeepSpeed ZeRO</button>
+            <button type="button" data-fw="fsdp2">PyTorch FSDP2</button>
+          </div>
+        </div>
+        <div class="atlas-detail">
+          <div class="path-summary">
+            <div class="source-kicker" id="version"></div>
+            <h3 id="decision" aria-live="polite"></h3>
+            <p id="choice"></p>
+            <div class="checkpoint">
+              <b>怎样验证</b><p id="verify"></p>
+              <b>如果仍然对不上</b><p id="distinguish"></p>
+              <a id="lab" href="../index.html#pretraining">对应实验 ↗</a>
+            </div>
+          </div>
+          <div class="path-lines">
+            <span class="source-kicker">上游源码　/　点击函数跳到对应行 ↗</span>
+            <ol id="symbols"></ol>
+          </div>
+        </div>
+      </div>
+      <noscript>请启用脚本切换问题与框架。下方保留了选型建议和上游文档入口。</noscript>
+    </section>
+    <section id="choose" aria-labelledby="choose-title">
+      <h2 id="choose-title">什么时候值得换框架？</h2>
+      <p class="scope">Megatron-LM 提供训练入口，Megatron Core 管理并行组和流水线等机制。DeepSpeed Engine 接管训练循环中的关键步骤，ZeRO 负责状态分片。FSDP2 是 PyTorch 的模块分片接口，数据、目标和调度由训练代码组织。</p>
+      <p class="scope">先确定每一组参数的归属，以及梯度在何处被缩放和同步。多维并行可以组合，但同一参数不能未经适配就同时交给 ZeRO-3 和 FSDP2 管理。下列选择按约束排序，需在同一任务上验证。</p>
+      <div class="decisions">
+        <article>
+          <span class="source-kicker">多模态预训练</span>
+          <h3>新视觉编码器还在快速迭代</h3>
+          <p>已有 PyTorch 训练循环，主要瓶颈是训练状态。先用 FSDP2 从子模块向根模块分组，单独测视觉塔、投影层与语言块的峰值，核对混合精度和冻结参数的更新边界。</p>
+          <p>如果最小可用分组的完整计算仍超预算，检查是否需要层内张量并行。若主要增长来自视觉激活，则优先复核图像分辨率、分桶和重计算。</p>
+          <a href="?framework=fsdp2#shard">看模块分组 ↗</a>
+        </article>
+        <article>
+          <span class="source-kicker">多模态中训练</span>
+          <h3>长视频拉高单样本计算量</h3>
+          <p>现有模型已适配 Megatron，扩展窗口后最慢的流水线级卡在注意力。先评估 CP 与现有 TP、PP 的映射，保持每步有效目标数和样本组成一致。</p>
+          <p>如果跨卡交换已占主要时间，比较更小的 CP 组和重计算。考虑 Ulysses 时还要验证头数布局、GQA 形状以及跨窗口的因果掩码。</p>
+          <a href="?framework=megatron#context">看上下文切分 ↗</a>
+        </article>
+        <article>
+          <span class="source-kicker">具身轨迹中训练</span>
+          <h3>加入多视角轨迹后显存不足</h3>
+          <p>已有 DeepSpeed 任务。先把模型常驻、视觉激活和数据预取分开测。若 ZeRO-2 下完整权重仍过大，再试 ZeRO-3，按模块检查取回参数的等待。</p>
+          <p>考虑卸载时，同时记录相机帧解码等待、主机带宽和步时尾部。若主机已饱和，继续转移状态可能令每秒有效动作数下降。</p>
+          <a href="?framework=deepspeed#communication">看预取与归约 ↗</a>
+        </article>
+      </div>
+      <div class="comparison">
+        <h3>用同一小批样本做切换验收</h3>
+        <ol>
+          <li><b>先对齐目标。</b>固定初始权重、随机性、原始样本及掩码，逐项比对有效计数、损失分子、梯度和一次更新后的参数。独立动作损失沿用自己的单位和权重。</li>
+          <li><b>再比较系统。</b>固定 GPU 数量、精度、全局工作量与预热窗口，记录每步有效目标数、单卡峰值、暴露通信和步时分位数。分开记录丢样、失败与恢复。</li>
+          <li><b>最后做中断对照。</b>从相同更新边界重启，核对样本 ID、图像与动作时间戳、学习率和优化器矩。切换拓扑前单独验证重分片与数据重排。</li>
+        </ol>
+      </div>
+    </section>
+    <section id="versions" aria-labelledby="versions-title">
+      <h2 id="versions-title">固定版本与阅读范围</h2>
+      <p class="scope">每条源码路径指向下面的版本。官方指南用于补充概念，可能随上游更新。阅读其他版本时先核对函数签名、配置分支和恢复格式。</p>
+      <ul class="reference">
+        <li><a href="https://github.com/NVIDIA/Megatron-LM/tree/23e00ed0963c35382dfe8a5a94fb3cda4d21e133">Megatron-LM · core_v0.14.0 · 23e00ed ↗</a><a href="https://docs.nvidia.com/megatron/dist-optimizer">分布式优化器</a><a href="https://docs.nvidia.com/megatron/parallelism-guide/context-parallel">上下文并行</a></li>
+        <li><a href="https://github.com/deepspeedai/DeepSpeed/tree/6eb98aaf03419d1a3a608b0955eb3eae5ad2dc27">DeepSpeed · v0.18.3 · 6eb98aa ↗</a><a href="https://deepspeed.readthedocs.io/en/stable/zero3.html">ZeRO</a><a href="https://deepspeed.readthedocs.io/en/stable/model-checkpointing.html">检查点</a><a href="https://www.deepspeed.ai/tutorials/ulysses-alst-sequence-parallelism/">Ulysses</a></li>
+        <li><a href="https://github.com/pytorch/pytorch/tree/ba56102387ef21a3b04b357e5b183d48f0afefc7">PyTorch · v2.8.0 · ba56102 ↗</a><a href="https://docs.pytorch.org/docs/2.8/distributed.fsdp.fully_shard.html">FSDP2</a><a href="https://docs.pytorch.org/docs/2.8/distributed.checkpoint.html">分布式检查点</a></li>
+      </ul>
+    </section>
+    <footer>
+      <a href="https://yunhe12x.github.io/haokun12x.github.io/#training">← 周涵韬的工程作品</a>
+      <a href="training-101.html">训练公式与推导</a>
+      <a href="#top">回到顶部 ↑</a>
+    </footer>
+  </main>
+</body>
+</html>

@@ -365,7 +365,7 @@ button, select, input { font: inherit; }
 .flow-meta small { display: block; font: 600 0.72rem var(--mono); color: var(--gold); letter-spacing: 0.06em; margin-bottom: 4px; }
 .flow-meta code { font-size: 0.8rem; background: none; border: 0; padding: 0; }
 
-.chapter-grid,
+.chapter-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
 .proof-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
 .chapter-card,
 .proof-grid > div {

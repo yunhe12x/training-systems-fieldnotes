@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>训练排障实验室 · 从第一处差异开始 — 周涵韬</title>
+  <meta name="description" content="四个 AI 基础设施故障案例。用 eBPF 拆分数据加载等待，复现算子融合布局错误，对齐 JAX 与 PyTorch 更新，追踪 GPU 反向归约。">
+  <link rel="icon" href="../assets/logo.svg">
+  <link rel="stylesheet" href="../assets/deep-dive.css">
+  <link rel="stylesheet" href="debugging.css">
+</head>
+<body id="top">
+  <header class="deep-bar"><div>
+    <a class="deep-brand" href="../index.html#debugging"><img src="../assets/logo.svg" alt="" width="28" height="28">训练框架与集群</a>
+    <nav aria-label="相关专题"><a href="cluster.html">平台</a><a href="training-101.html">训练系统 101</a><a href="precision.html">精度基础</a><a href="https://yunhe12x.github.io/haokun12x.github.io/#training">个人主页 ↖</a></nav>
+  </div></header>
+  <main class="deep-wrap lab-book">
+    <header>
+      <span class="eyebrow">Training systems　/　训练排障实验室</span>
+      <h1>第一次分歧，发生在哪里？</h1>
+      <p class="deep-lead">GPU 空等、换卡后掉点、重跑不一致。先找一个本该不变的量，再设计一个只改一处的实验。下面的案例都保留了能推翻最初判断的对照。</p>
+    </header>
+    <div class="dossiers">
+      <article style="--c:#64ddbf">
+        <div class="title"><b>01　/　Linux · eBPF</b><span>项目排障　/　合成时间线</span></div>
+        <h2><a href="ebpf.html">同样等了 8.4 ms，<br>线程是睡着了，还是在排队？</a></h2>
+        <svg role="img" aria-label="总时长不变时，唤醒点决定睡眠和可运行等待的分界" viewBox="0 0 440 98">
+          <text x="0" y="32">T17</text><text x="0" y="74">T17</text>
+          <path stroke="#354254" stroke-width="14" d="M55 28H435M55 70H435"/>
+          <path stroke="currentColor" stroke-width="14" d="M55 28H61M61 28H418M428 28H435M55 70H61M61 70H113M428 70H435"/>
+          <path stroke="#e8b96e" stroke-width="14" d="M418 28H428M113 70H428"/>
+          <path stroke="#e8b96e" stroke-dasharray="3 3" d="M113 53V89M418 10V43"/>
+          <text x="335" y="12">晚唤醒</text><text x="121" y="54">早唤醒</text>
+        </svg>
+        <p>从共享盘上第一个 batch 的阻塞出发，沿系统调用和调度事件重建等待。移除一条唤醒记录，看看哪些结论还成立。</p>
+        <div class="jumps"><a href="ebpf.html#sample">bpftrace 示例</a><a href="ebpf.html#trace">拖动唤醒点</a><a href="ebpf.html#histogram">重算 P95</a></div>
+      </article>
+      <article style="--c:#ffbe78">
+        <div class="title"><b>02　/　Biren · SwiGLU</b><span>国产卡适配　/　CPU 反例</span></div>
+        <h2><a href="fusion.html">只改第一个 token，<br>为什么第二个也变了？</a></h2>
+        <svg role="img" aria-label="分视图布局中真实行距是 2H，误用 H 后读到上一行" viewBox="0 0 440 98">
+          <path stroke="#344557" stroke-width="29" d="M4 50H103M112 50H211M220 50H319M328 50H427"/>
+          <path stroke="currentColor" stroke-width="29" opacity=".35" d="M112 50H211"/>
+          <path fill="none" stroke="currentColor" stroke-width="1.6" d="M52 31V17H161V31m-5-7 5 7 5-7"/>
+          <path fill="none" stroke="#64ddbf" stroke-width="1.6" d="M52 68V84H270V68m-5 7 5-7 5 7"/>
+          <text x="24" y="55">gate 0</text><text x="143" y="55">up 0</text><text x="244" y="55">gate 1</text><text x="357" y="55">up 1</text>
+          <text x="175" y="20">+ H</text><text x="284" y="88">+ 2H</text>
+        </svg>
+        <p>从实际行距追到地址偏移，再做跨 token 梯度检查。把复现带到壁仞环境，先证明运行时选中了哪条路径，再选修法。</p>
+        <div class="jumps"><a href="fusion.html#lab">布局实验</a><a href="fusion.html#backend">壁仞源码</a><a href="fusion.html#repair">止损与修复</a></div>
+      </article>
+      <article style="--c:#8abafc">
+        <div class="title"><b>03　/　JAX · PyTorch</b><span>双框架 CPU 实测</span></div>
+        <h2><a href="parity.html">loss 完全相同，<br>参数为什么朝相反方向更新？</a></h2>
+        <svg role="img" aria-label="第一步从 0.125 向两侧更新" viewBox="0 0 440 98">
+          <path stroke="#364959" stroke-dasharray="4 4" d="M219 7V94M19 50H420"/>
+          <path stroke="#ffbe78" stroke-width="3" d="M219 50H50l9 6m-9-6 9-6"/>
+          <path stroke="currentColor" stroke-width="3" d="M219 50H388l-9 6m9-6-9-6"/>
+          <circle r="5" cx="219" cy="50" fill="#fff"/><text x="31" y="33">JAX</text><text x="336" y="33">PyTorch</text>
+          <text x="6" y="80">0.123999</text><text x="198" y="80">0.125</text><text x="362" y="80">0.125999</text>
+        </svg>
+        <p>固定四条样本，沿优势标准差、共享梯度和 AdamW 的两个矩重放 16 步。用另一个动作分块实验拆出断掉的梯度路径。</p>
+        <div class="jumps"><a href="parity.html#replay">单步对账</a><a href="parity.html#optimizer">状态恢复</a><a href="parity.html#vjp">VJP 校验</a></div>
+      </article>
+      <article style="--c:#c7a2fa">
+        <div class="title"><b>04　/　GPU · PPO</b><span>项目审计　/　CPU 复算</span></div>
+        <h2><a href="determinism.html">同一批 32 个回合，<br>第一次更新为什么就分开了？</a></h2>
+        <svg role="img" aria-label="四个相互重叠的池化窗口对同一个像素贡献梯度" viewBox="0 0 440 98">
+          <g fill="currentColor" fill-opacity=".1" stroke="currentColor"><rect x="7" y="5" width="52" height="50"/><rect x="46" y="5" width="52" height="50"/><rect x="7" y="42" width="52" height="50"/><rect x="46" y="42" width="52" height="50"/></g>
+          <rect x="46" y="42" width="13" height="13" fill="currentColor"/>
+          <text x="118" y="30">13 × 13 → 6 × 6</text><text x="118" y="58">重叠像素</text><text x="118" y="79">4 份梯度</text>
+          <path stroke="currentColor" stroke-width="1.4" d="M260 11L360 49M260 36L360 49M260 62L360 49M260 87L360 49"/><circle r="5" cx="360" cy="49" fill="currentColor"/><text x="377" y="54">∇x</text>
+        </svg>
+        <p>普通 PPO 和 KL 约束组在第一批采用相同更新。沿轨迹校验和、后端确定性与池化反向追查，区分可复现的现象与尚未证明的根因。</p>
+        <div class="jumps"><a href="determinism.html#audit">更新审计</a><a href="determinism.html#pool">点选像素</a><a href="determinism.html#accept">复验条件</a></div>
+      </article>
+    </div>
+    <aside class="callout">
+      <strong>05　/　从训练走到推理 · 美的 VLA</strong>
+      <p>直接编译后动作发生偏移。把同一份状态注入去噪的每一步，区分单步误差和累积偏移。再用两种缓冲初值，查清为什么概率和为 1 也可能算错。</p>
+      <div class="jumps"><a href="https://yunhe12x.github.io/haokun12x.github.io/systems/inference/vla.html">完整案例</a><a href="https://yunhe12x.github.io/haokun12x.github.io/systems/inference/vla.html#drift">十步对照</a><a href="https://yunhe12x.github.io/haokun12x.github.io/systems/inference/vla.html#tail">GPU 边界复算</a></div>
+    </aside>
+    <section id="triage">
+      <span class="eyebrow">Triage　/　实验顺序</span>
+      <h2>只剩一次重跑预算，先用在哪？</h2>
+      <p>假设一次升级同时换了训练框架、设备和融合开关。先拿分歧发生前的检查点和下一批数据，保留数据游标、张量布局与优化器状态。每次固定下游输入，按第一处分歧选下一个实验。</p>
+      <ol>
+        <li><b>同一条路径，自己能重复吗？</b><p>同一份输入在旧环境和新环境各自重复，先量出各自的波动。如果同一环境内部差异已经很大，先查随机状态、执行计划和<a href="determinism.html">归约次序</a>。跨环境的一次差值无法单独说明因果。</p></li>
+        <li><b>两个后端能否消费同一份数据？</b><p>核对的是模型真正读到的张量。原图相同不代表裁剪、归一化、填充与标签一致。数据已准备好却没有进入前向，转到<a href="ebpf.html">线程和队列时间线</a>。</p></li>
+        <li><b>把同一份上游梯度注入两边</b><p>先在参考路径比较框架，再固定框架切换设备，在相同设备上切换融合开关。用单行、多行、非连续布局分别测试。只在某个组合出错时，补齐<a href="fusion.html#proof">相应的交叉对照</a>。</p></li>
+        <li><b>一步过了，恢复后的第一步呢？</b><p>对比归约后梯度、裁剪后梯度、两个矩、学习率和权重增量。切换配置时首先保留一次<a href="parity.html#optimizer">恢复前后的逐项对账</a>。再去解释长期曲线、任务指标或端到端吞吐。</p></li>
+      </ol>
+      <p class="meta">合成时间线和故障注入只证明对应机制。项目记录、当前 CPU 实测、需要真机复核的假设分别写在各篇中。</p>
+    </section>
+    <footer><a href="cluster.html">GPU 集群与调度 ↗</a><a href="training-101.html">训练系统 101 ↗</a><a href="sources.html">训练框架源码 ↗</a><a href="#top">回到开头 ↑</a></footer>
+  </main>
+</body>
+</html>

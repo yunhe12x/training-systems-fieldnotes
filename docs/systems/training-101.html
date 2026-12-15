@@ -1,0 +1,335 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>训练系统 101 · 从损失函数到分布式执行 — 周涵韬</title>
+  <meta name="description" content="用多模态视频和双臂操作两条业务线，拆解预训练、中训练的目标、张量、梯度归约与框架选型。包含双进程 PyTorch 验算及源码索引。">
+  <link rel="icon" href="../assets/logo.svg">
+  <link rel="stylesheet" href="../assets/deep-dive.css">
+  <link rel="stylesheet" href="../assets/katex/katex.min.css">
+  <link rel="stylesheet" href="training-101.css">
+  <script src="../assets/katex/katex.min.js" defer></script>
+  <script src="training-101.js" defer></script>
+</head>
+<body id="top">
+  <header class="deep-bar"><div>
+    <a class="deep-brand" href="../index.html#frameworks"><img src="../assets/logo.svg" width="28" height="28" alt="">训练框架</a>
+    <nav aria-label="手册章节">
+      <a href="#gradient">梯度归约</a><a href="#multimodal">多模态</a><a href="#embodied">具身</a><a href="#choice">选型</a><a href="sources.html">源码 ↗</a>
+    </nav>
+  </div></header>
+  <main class="deep-wrap book">
+    <div class="cover">
+      <div>
+        <a class="by" href="https://yunhe12x.github.io/haokun12x.github.io/#training">← 周涵韬　/　AI Systems</a>
+        <p class="folio">TRAINING SYSTEMS 101　/　预训练与中训练</p>
+        <h1>一次参数更新，<br>究竟在平均什么？</h1>
+        <p class="intro-text">我负责搭建预训练和中训练框架，也做过多模态与具身模型的后训练。用一段视频和一条机器人轨迹，看看换数据或换框架时，哪些数要分开算。</p>
+      </div>
+      <figure class="ledger">
+        <figcaption><span>同一个 batch 的三种计数</span><small>示例</small></figcaption>
+        <div><strong>输入位置</strong><span>四帧图像与文本</span><b>2,816</b></div>
+        <div><strong>监督目标</strong><span>回答的 token</span><b>128</b></div>
+        <div><strong>注意力</strong><span>因果可见位置对</span><b>3,966,336</b></div>
+        <p>视觉前缀增加注意力计算量，即使它本身不参与语言交叉熵。三种数分别决定输入形状、损失分母和一部分计算成本。</p>
+        <a href="#visual-budget">改变帧数与窗口，重算这笔账 ↓</a>
+      </figure>
+    </div>
+    <div class="routes">
+      <a href="#gradient"><small>01　/　共同起点</small><strong>loss 一样，梯度相反</strong><span>用两个副本验算一次更新</span></a>
+      <a href="#multimodal"><small>02　/　多模态</small><strong>从单图到击球视频</strong><span>视觉前缀、混合采样、长上下文</span></a>
+      <a href="#embodied"><small>03　/　具身</small><strong>从动作块到双臂插接</strong><span>动作专家、未来帧、回合边界</span></a>
+    </div>
+    <p class="status">项目事实来自公开的 RoboGolf 研究和双臂 USB 仿真工作。文中把这些问题延伸到基础训练与领域适配，分别标明代码观察、工程推演和构造数据。框架对照按公开版本展开。</p>
+    <noscript>本页公式原文及正文可直接阅读。启用 JavaScript 后可以调整实验参数与渲染公式。</noscript>
+
+    <section id="gradient">
+      <span class="eyebrow">01　/　Pre-training</span>
+      <h2>图像和回答长短不同，如何让每个目标只算一次？</h2>
+      <p>给一批图文样本做自回归学习。有的样本用大量图像位置换来一句判断，有的只用一张图却有很长的描述。先明确这次优化选了“所有有效文本目标等权”。若产品需要按视频或任务等权，权重和验收基准都要一起改。</p>
+      <div class="derivation">
+        <div class="math">\ell_{rbi}=-\log p_\theta(y_{rbi}\mid x_{rb,&lt;i},\,V_{rb})</div>
+        <div class="math">S_{rb}=\sum_i m_{rbi}\ell_{rbi},\qquad n_{rb}=\sum_i m_{rbi}</div>
+        <div class="math">L=\frac{\sum_{r,b} S_{rb}}{N},\quad N=\sum_{r,b}n_{rb}</div>
+      </div>
+      <p><i>r</i> 是数据副本，<i>b</i> 是累积微批，<i>i</i> 是预测目标位置。<i>V</i> 表示视觉条件。<i>m</i> 取 0 或 1，按照实际参与监督的、完成因果移位后的标签来数。在一条样本里，某个位置可以被注意力看见，损失权重却为零。</p>
+      <h3>把词表缩到两个词，观察梯度的方向</h3>
+      <p>把“能否进洞”简化成二分类。两个 logit 为 [0, z]，每个有效标签的梯度为 σ(z) − y。假设有两个数据副本，每个累积两次。A 上有 8 个标签，其中 7 个为正，B 上只有 2 个，都是负例。为方便逐项核算，所有目标共享一个 z。</p>
+      <div class="bench" id="grad-lab">
+        <div class="bench-head"><strong>四个微批，一次更新</strong><small>构造样本 · SGD 方向</small></div>
+        <div class="dual">
+          <div>
+            <div class="matrix-h" aria-hidden="true"><span></span><span>微批 1</span><span>微批 2</span></div>
+            <div class="matrix-row"><b>A</b><div class="marks" data-batch="0"></div><div class="marks" data-batch="1"></div></div>
+            <div class="matrix-row"><b>B</b><div class="marks" data-batch="2"></div><div class="marks" data-batch="3"></div></div>
+            <div class="legend-row"><span><i class="one"></i> 正例</span><span><i class="zero"></i> 负例</span><span><i></i> 忽略</span></div>
+            <label class="slider" for="logit"><span>预测分数 z</span><output id="z-current" for="logit">0.00</output></label>
+            <input type="range" min="-2" max="2" step=".25" value="0" id="logit">
+            <button type="button" class="reset" id="reset-z">恢复相同的 loss</button>
+          </div>
+          <div>
+            <table class="numbers"><caption>三种归约方式，比较同一批标签</caption>
+              <thead><tr><th>等权单位</th><th>loss</th><th>梯度</th><th>z 更新</th></tr></thead>
+              <tbody id="gradient-results"></tbody>
+            </table>
+            <p class="result" id="gradient-story" aria-live="polite"></p>
+          </div>
+        </div>
+      </div>
+      <p>当 z = 0，每一个标签的 loss 都是 ln 2。若四个微批等权，正例的有效占比是 (5/6 + 2/2 + 0 + 0) / 4。若十个目标等权，占比为 7/10。前者小于 0.5，后者大于 0.5，只看 loss 曲线很难发现这次错误。</p>
+      <h3>从分母推到同步点</h3>
+      <p>先看纯数据并行。若 D 个副本的通信结果是梯度均值，且训练循环没有再除以累积步数，那么每个微批对局部损失和反传时乘 D/N。N 必须覆盖整个更新窗口。若事先拿不到 N，可在梯度同步后统一缩放，并在梯度裁剪和优化器更新之前完成。</p>
+      <div class="derivation">
+        <div class="math">\frac{1}{D}\sum_r\sum_b\nabla_\theta\!\left(\frac{D}{N} S_{rb}\right)=\nabla_\theta L</div>
+      </div>
+      <div class="source-pair">
+        <div>
+          <h4>双进程验证</h4>
+          <p>以拼接全批的单进程结果为基准。检查不等长、一个副本无有效标签、整个更新无有效标签三种情况。本地为空的副本仍需参加同步，只有全局为空才一致跳过这次更新。</p>
+          <a href="check_update.py" download>下载 PyTorch CPU 验算脚本 ↓</a>
+        </div>
+        <pre aria-label="带梯度累积的 DDP 归约伪代码"><code># 每个副本先拿到本次更新的全部微批
+N = all_reduce_sum(local_valid_count)
+if N &gt; 0:
+    for batch in window:
+        # 最后一次才同步，其余前反向放进 no_sync
+        S = masked_cross_entropy_sum(batch)
+        (S * dp_size / N).backward()
+    clip_grad_norm_(parameters, limit)
+    optimizer.step()</code></pre>
+      </div>
+      <details><summary>怎样跑这段代码，什么情况下不能照搬？</summary>
+        <p>运行 <code>python check_update.py</code>。在 Windows 上用 PyTorch 2.7.1+cpu 和本地回环接口验证了两个 Gloo 进程。z = 0 时，按目标、按副本、按微批得到的梯度依次为 −0.200000、+0.062500、+0.041667。脚本使用双精度与 DDP 默认平均，Windows 的设备初始化选项与版本有关。</p>
+        <p>改变通信钩子、框架自带的梯度累积除数、混合精度或并行组后，应按实际归约路径重新推导。AMP 梯度须在裁剪前反缩放。下文的 FSDP2 源码按 PyTorch 2.8 阅读。</p>
+        <a href="https://docs.pytorch.org/docs/2.8/generated/torch.nn.parallel.DistributedDataParallel.html">PyTorch 2.8 · DistributedDataParallel ↗</a>
+      </details>
+      <h3>换框架时，沿同一份损失追到最后一次除法</h3>
+      <ol class="trace">
+        <li><a href="sources.html?framework=megatron#loss">Megatron Core ↗</a><p><code>loss_func</code> 同时返回损失和与有效数。沿调度器检查 <code>calculate_per_token_loss</code> 分支。按 token 归一时，末级的计数沿流水线广播，经 DP × CP 组求和，再由 <code>finalize_model_grads</code> 缩放。TP 各份若持有重复计数，不能再乘 TP。</p></li>
+        <li><a href="sources.html?framework=deepspeed#loss">DeepSpeed ↗</a><p>跟进 <code>engine.backward</code> 的梯度累积缩放与 ZeRO 归约。把“返回给日志的 loss”和真正传向参数的梯度分别追踪，先用上面的不等长微批验证，再决定训练器还应承担哪次缩放。</p></li>
+        <li><a href="sources.html?framework=fsdp2#loss">PyTorch FSDP2 ↗</a><p><code>fully_shard</code> 决定参数组与通信边界。有效目标统计仍由训练循环定义。核对哪些微批触发梯度同步、归约采用何种除数，再比较分片后的本地梯度与全批基准相同切片。</p></li>
+      </ol>
+      <p class="ref">直接检查 Megatron 源文件　<a href="https://github.com/NVIDIA/Megatron-LM/blob/23e00ed0963c35382dfe8a5a94fb3cda4d21e133/pretrain_gpt.py#L223-L282">分子与个数</a> · <a href="https://github.com/NVIDIA/Megatron-LM/blob/23e00ed0963c35382dfe8a5a94fb3cda4d21e133/megatron/core/pipeline_parallel/schedules.py#L232-L250">调度器分支</a> · <a href="https://github.com/NVIDIA/Megatron-LM/blob/23e00ed0963c35382dfe8a5a94fb3cda4d21e133/megatron/core/distributed/finalize_model_grads.py#L461-L474">最终缩放</a></p>
+    </section>
+
+    <section id="multimodal">
+      <span class="eyebrow">02　/　Multimodal</span>
+      <h2>多模态训练 · 从一幅场地图到一段击球视频</h2>
+      <p class="evidence"><b>实际项目</b>在 RoboGolf 中，我们用 RGB-D 观察场地，用事件相机追踪球路，记录了 25 种场地布局的 500 段视频，构建图文问答并微调视觉语言模型。击球失败后，模型需要根据轨迹解释偏差，判断是否还存在可行路径。<a href="https://arxiv.org/html/2406.10157v5#S3">论文方法与数据 ↗</a></p>
+      <p>这批数据的公开用途是微调和评测。下面从相同的业务需求倒推基础训练系统，帧数、窗口、并行方式均为可调的工程示例，不能用来描述论文中真实的训练规模。</p>
+
+      <h3>预训练 · 同一帧图像，检索和生成要求不同</h3>
+      <p>假设数据中既有场地照片与描述，也有带关键帧的动作说明。一个需求是从描述找回对应的场地，另一个是给定画面生成球路描述。两者都需要视觉特征，训练时跨卡传输的对象却完全不同。</p>
+      <div class="twins">
+        <div><h4>图文对齐 · 候选集合有多大？</h4>
+          <div class="math">\ell_i=-\log\frac{\exp(q_i^\top k_i/\tau)}{\sum_{j=1}^{B}\exp(q_i^\top k_j/\tau)}</div>
+          <p>以图检文的单向对比目标为例。q、k 为归一化特征，τ 为温度。若分母用全局样本作候选，收集特征时要维护样本 ID、有效长度及正例下标，并确认远端特征需要的梯度能回到拥有者。</p>
+          <p>同一布局有多段相似描述时，先排除重复正例成为假负例。拿小批量对照单卡全局相似度矩阵和两侧编码器梯度，检查跨卡拼接的顺序。</p>
+          <a href="https://arxiv.org/abs/2103.00020">CLIP · 对比学习目标 ↗</a>
+        </div>
+        <div><h4>视觉前缀 · 哪些位置有标签？</h4>
+          <div class="math">H=[P(f_v(I));\,E(x)],\quad L=S/N</div>
+          <p>把图像特征投影到语言模型隐藏维度。每个图像占位符可能展开为许多向量。同步扩展注意力掩码、标签和位置编号，图像位置可见但不直接预测词表 ID。</p>
+          <p>在一个样本里放两幅可区分的图，交换图像顺序，只应改变相应特征片段。核对展开后长度、回答首词、结束符与截断位置。</p>
+          <a href="https://github.com/haotian-liu/LLaVA/blob/c121f0432da27facab705978f83c4ada465e46fd/llava/model/llava_arch.py#L226-L285">LLaVA · 图像展开与 IGNORE_INDEX ↗</a>
+        </div>
+      </div>
+
+      <h3 id="visual-budget">中训练 · 追加轨迹帧以后，回答还在窗口里吗？</h3>
+      <p>把单图描述扩展成时序问答。每帧按 14 × 14 像素切成不重叠的 patch，假设每个 patch 恰好投影成一个前缀位置，不做压缩。之后是 384 个提示位置与 128 个回答目标。这个简化例子采用完整因果注意力和右侧截断。</p>
+      <div class="derivation">
+        <div class="math">L_v=F(R/14)^2,\quad L=L_v+384+128</div>
+        <div class="math">N_{\mathrm{answer}}=\min(128,\max(0,W-L_v-384))</div>
+      </div>
+      <div class="bench" id="vision-lab">
+        <div class="bench-head"><strong>视觉前缀预算</strong><small>推演 · 单序列</small></div>
+        <div class="dual">
+          <div class="controls">
+            <fieldset><legend>取样帧数 F</legend><div class="switch" data-control="frames">
+              <button>1</button><button aria-pressed="true">4</button><button>8</button><button>16</button></div></fieldset>
+            <fieldset><legend>正方形帧边长 R · px</legend><div class="switch" data-control="resolution">
+              <button>224</button><button aria-pressed="true">336</button><button>448</button></div></fieldset>
+            <fieldset><legend>输入窗口 W</legend><div class="switch" data-control="window">
+              <button value="4096" aria-pressed="true">4K</button><button value="8192">8K</button><button value="16384">16K</button></div></fieldset>
+          </div>
+          <div aria-live="polite">
+            <div class="value-line"><span>完整输入</span><b id="full-input"></b></div>
+            <div id="ribbon" aria-hidden="true"><i></i><i></i><i></i></div>
+            <div class="legend-row"><span><i class="one"></i> 图像</span><span><i class="text"></i> 提示</span><span><i class="zero"></i> 回答</span></div>
+            <div class="value-line"><span>窗口内的回答目标</span><b id="answer-count"></b></div>
+            <div class="value-line"><span>截断后可见位置对</span><b id="attn-pairs"></b></div>
+            <p class="result" id="vision-story"></p>
+          </div>
+        </div>
+      </div>
+      <p>试试 8 帧、336 像素、4K 窗口。图像本身就有 4,608 个位置。直接截掉右侧会让目标清零。对球路任务，先保留击球、首次碰壁和最终停止三类关键时刻，再分配其余帧预算。若无法保留完整图像块与回答，就拒绝这条样本并记录原因。上面的截断结果只用来暴露问题。</p>
+
+      <h3 id="mixture">中训练 · 25% 的领域样本到底占了多少训练预算？</h3>
+      <p>假设通用图文每条 512 个输入位置、128 个目标。把刚才的完整视频样本混进来，保持相同的 128 个回答目标。以下按完整序列测算，暂时不截断、不补齐，也不计视觉编码器的 FLOPs。选中的窗口若不足，需先解决上面的准入问题。</p>
+      <div class="derivation">
+        <div class="math">s(c)=\frac{\alpha c_v}{\alpha c_v+(1-\alpha)c_g}</div>
+        <div class="math">c\in\{N,L,L(L+1)/2\}</div>
+      </div>
+      <p>α 是视频的样本占比。分别把每条样本的有效目标数 N、输入长度 L 和因果可见位置对数代入 c，就能算出三种预算中视频各占多少。</p>
+      <div class="bench">
+        <div class="dual">
+          <div>
+            <label class="slider" for="mix">按样本数混入视频 <output for="mix" id="mix-value"></output></label>
+            <input type="range" min="5" max="90" step="5" value="25" id="mix">
+            <p id="mix-story" class="result" aria-live="polite"></p>
+          </div>
+          <div class="shares" id="shares" aria-label="视频在各类预算中的占比"></div>
+        </div>
+      </div>
+      <ol class="trace">
+        <li><a href="../index.html#note/packing">先核对组批 ↗</a><p>按场地和回合切分数据，再按视觉长度与语言长度分桶。若一条 8 帧视频和多条短问答在同一批，按序列数均分常会让某些 rank 晚到。按各样本可见位置对与图像编码成本试分配，用实测校准。</p></li>
+        <li><a href="sources.html?framework=megatron#context">再看长上下文 ↗</a><p>若单条序列已经超出激活预算，才考虑按上下文拆分。打包场景要对齐文档边界、全局位置和视觉段首尾。跨卡比较相同输入的 logits 与梯度。GQA 会改变远端 K/V 的载荷，检查通信前是否已展开共享头。</p></li>
+        <li><a href="sources.html?framework=fsdp2#shard">最后看模型状态 ↗</a><p>若主要显存来自可训练的视觉塔与解码器参数，按块组织分片，观察预取时两组完整参数是否短暂共存。冻结视觉塔可省优化器状态，仍要执行视觉前向。改动可训练集合后重建优化器并验证参数列表。</p></li>
+      </ol>
+      <p class="result">验证时固定布局划分和样本集合。先只调领域比例，再单独提高帧数或窗口。分别报告短图文能力、轨迹问答、回答被截断比例、每秒有效监督 token 和最慢 rank 时间。增加视频样本带来的效果需要用相同预算的对照来判断。</p>
+      <h3 id="domain-loss">中训练 · 视频只回答一个字，怎么保住它的训练权重？</h3>
+      <p>把上面的等长回答假设拿掉。沿用开篇的十个标签，假设每个微批恰好装一条样本。前三条是通用图文，共 9 个目标、7 个正例。最后一条是击球视频，只问“能进洞吗”，单个目标为负。视频占四分之一的样本，按全局 token 平均时却只占十分之一的损失权重。</p>
+      <div class="derivation">
+        <div class="math">L_\lambda=(1-\lambda)\frac{S_g}{N_g}+\lambda\frac{S_v}{N_v}</div>
+        <div class="math">\left.\frac{\partial L_\lambda}{\partial z}\right|_{z=0}=\frac{1}{2}-(1-\lambda)\frac{7}{9}</div>
+      </div>
+      <p>目标改成域内每个 token 等权、域间按 λ 配比。样本、输入形状和通信量都可以保持不变。只把视频损失权重从 25% 调到 40%，梯度就从 −0.083333 变成 +0.033333。这里两个方向各自符合设定的目标。若配置只写“25% 视频”，训练器无法判断该控制采样器还是损失函数。</p>
+      <div class="source-pair">
+        <div>
+          <h4>让数据分片不再改变领域权重</h4>
+          <p>先跨所有微批和副本汇总两类标签计数。副本 A 没有视频，依然参加同一轮计数与反传。下面假设纯 DDP 对梯度取均值，损失采用逐域求和。若某个必需的域在整个窗口缺席，先重新组批，避免悄悄改变目标。</p>
+          <a href="check_update.py" download>下载双进程脚本 · domain_update ↓</a>
+        </div>
+        <pre aria-label="两个领域的 DDP 损失加权伪代码"><code># 每个更新窗口同步一次有效目标数
+Ng, Nv = all_reduce_sum(counts)
+assert Ng &gt; 0 and Nv &gt; 0
+for batch in window:
+    # 累积同步方式沿用开篇示例
+    Sg, Sv = masked_sums(batch)
+    local = (1 - w) * Sg / Ng + w * Sv / Nv
+    (dp_size * local).backward()</code></pre>
+      </div>
+      <details><summary>同一目标交给三套框架，分别要改动哪里？</summary>
+        <p>以单个微批的 <code>local</code> 为起点，假设有 D 个数据副本、每个副本累积 K 次。以下限定在源码对照页指定的分支，均无额外辅助损失。</p>
+        <p><a href="sources.html?framework=megatron#loss">Megatron · 末端按总 token 数归一</a>　若末端固定除以 N = Ng + Nv，就在损失回调中返回 N × local 和该微批的原始有效数。保持计数通道不带域权重。只给损失乘 λ 再按总 token 数除，域内样本长度仍会改变系数。</p>
+        <p><a href="sources.html?framework=deepspeed#loss">DeepSpeed · 累积与分片分别平均</a>　若引擎反向钩子除以 K、分片归约除以 D，传入 D × K × local。外层训练器也做累积缩放时，需要按实际路径重新核算。</p>
+        <p><a href="sources.html?framework=fsdp2#loss">FSDP2 · 仅对副本取平均</a>　训练循环给出 D × local，最后一个微批恢复梯度同步。对照全批基准时只比较当前分片对应的梯度，并记录关闭同步期间的显存峰值。</p>
+        <p>这里推演的是梯度缩放。双进程脚本实测 DDP，三套框架的实现顺序可沿源码链接检查。</p>
+      </details>
+      <h3>如果回答仍然错，下一轮该换数据还是换目标？</h3>
+      <p>保留场地和文字，只交换击球前后的关键帧。如果模型的解释完全不随时间顺序变化，先查解码顺序、位置与可见性。再把同一条问题改成只看静态布局就能回答的版本。两类题都退步时，回查整体图文能力和混合配比。只在需要运动信息时失败，才优先补时序监督。</p>
+      <p>把这次对照里的布局 ID、帧顺序、提示模板、可见区域和判断依据随样本带到后训练。缺少这些条件，两个看似相反的回答甚至可能针对不同的场地。</p>
+      <a class="continue" href="https://yunhe12x.github.io/post-training-101/?lang=zh#multimodal">接着看后训练 · 怎样用场地约束校验模型回答？ →</a>
+    </section>
+
+    <section id="embodied">
+      <span class="eyebrow">03　/　Embodied learning</span>
+      <h2>具身训练 · 从通用动作先验到双臂插接</h2>
+      <p class="evidence"><b>实际工作</b>我搭建机器人训练框架，在双臂 USB 插接任务上做过示范学习、动作专家适配和在线残差学习。这里取单张 RTX 5090 上的双 Franka 仿真作为可拆解的例子。单视角仿真配置和真机多视角采集分别讲解。</p>
+      <p>这里按训练职责划分阶段。预训练先解决跨任务的输入和动作表示，中训练延续基座做接触任务适配，后训练用执行反馈修正行为。不同团队也可能把动作专家适配称为微调。以下按数据来源和更新参数标注，避免仅凭阶段名判断算法。</p>
+      <h3>预训练 · 先把一条示范变成可训练的动作块</h3>
+      <p>在通用数据接口上，同一条轨迹可能有多种视角、采样频率和机械臂构型。我会把观测时间、相机有效位、关节顺序、动作单位和坐标系一起写进样本。绝对关节目标与位姿增量各有自己的归一化和解码器。训练与验证先按整条回合划分，再生成滑动窗口，避免重叠片段泄漏。</p>
+      <p>双臂示范的具体版本使用单帧 224 × 224 RGB、14 维状态和连续 16 步目标。对回合末尾重复末帧使张量等长，同时生成 <code>action_is_pad</code>。这一步只保证形状可堆叠，损失端仍要排除无效步。</p>
+      <div class="derivation">
+        <div class="math">m_{th}=\mathbf{1}[t+h&lt;T],\quad h=0,\ldots,H-1</div>
+        <div class="math">L_a=\frac{\sum_{t,h} m_{th}\,\lVert\hat a_{th}-a_{t+h}\rVert_1}{d_a\sum_{t,h}m_{th}}</div>
+      </div>
+      <p>上式是按有效动作标量取均值的 L1 参考目标，可在下面的世界动作模型分支看到。ACT 分支把掩码交给策略内部的损失实现，不能仅凭传入掩码就假设分母也相同。应在相同误差、不同补齐比例下单测归约。</p>
+      <div class="bench" id="chunk-lab">
+        <div class="bench-head"><strong>回合尾部的两种有效性</strong><small>构造 40 步回合 · 0 到 39</small></div>
+        <label class="slider" for="start-step">从第几步开始取块 <output for="start-step" id="start-at"></output></label>
+        <input type="range" min="0" max="39" step="1" value="35" id="start-step">
+        <div id="chunk-strip" aria-hidden="true"></div>
+        <div class="legend-row"><span><i class="one"></i> 有效动作</span><span><i></i> 补齐，不计损失</span><span><i class="zero"></i> 未来帧索引 t + 12</span></div>
+        <div class="dual calculation" aria-live="polite">
+          <div><span>动作损失分母</span><b id="act-valid"></b><p id="act-story"></p></div>
+          <div><span>未来图像监督</span><b id="future-valid"></b><p id="future-story"></p></div>
+        </div>
+      </div>
+      <p>在 t = 35 时，最后五个动作仍然有效，而 t + 12 已超出回合。若所有分支共用一个样本级开关，要么丢掉最后的接触动作，要么让模型去预测不存在的未来。把多个任务放进同一训练步时，按分支累计分子与有效数，再应用各项系数。</p>
+
+      <h3 id="experts">中训练 · 同样的双臂数据，换目标后改哪一层？</h3>
+      <div class="methods">
+        <article>
+          <h4>ACT　/　动作先验</h4>
+          <p>在 USB 示范上，先从成功回合生成动作块，按训练集统计状态与动作的均值和标准差。该配置关掉 VAE，动作分块长度为 16，策略配置一次执行 4 步。输出块的长度和调度器实际采纳的步数需要分别记录。</p>
+          <p><b>验收</b>同一批输入对照导出前后的动作和视觉特征，分别测单样本和多样本。用回合末尾样本检查补齐标签。闭环插入成功率再单独复核。</p>
+          <a href="https://arxiv.org/abs/2304.13705">ACT 原论文 ↗</a>
+        </article>
+        <article>
+          <h4>π0.5　/　流匹配动作专家</h4>
+          <p>在这个适配实验中，恢复完整基座，冻结视觉编码器，训练动作专家。标准化目标动作块为 A，采样噪声 ε 和时间 τ。用从动作到噪声的时间方向，目标速度是 ε − A。</p>
+          <div class="math">X_\tau=(1-\tau)A+\tau\epsilon</div>
+          <div class="math">L_{\rm flow}=\frac{\sum m\lVert v_\theta(X_\tau,\tau,o)-(\epsilon-A)\rVert^2}{d_a\sum m}</div>
+          <p>只统计实际使用的 14 个动作维度与有效时间步。训练分区上计算 1% 和 99% 分位数，与专家权重、基座指纹和分词器一起追踪。把归一化方式换成 ACT 的均值方差会改变动作尺度。</p>
+          <p><b>验收</b>固定噪声、时间和观测，检查损失以及可训练参数集合。恢复后对照解码出的动作单位和幅度。视觉编码器冻结后，图像预处理仍需与基座一致。</p>
+          <a href="https://github.com/Physical-Intelligence/openpi/blob/215abfb217dbac7d5f1273282331b9b1866c0479/src/openpi/models/pi0.py#L189-L214">OpenPI 同类公式的实现 ↗</a> · <a href="https://arxiv.org/abs/2504.16054">π0.5 论文 ↗</a>
+        </article>
+        <article>
+          <h4>WAM　/　动作与未来图像</h4>
+          <p>我在同一份示范划分上还训练了一个紧凑的世界动作模型。先提议粗动作，用前 12 步预测未来视觉表征，再据此修正动作。训练时还让真实动作走一次预测分支，比较两种输入下的未来帧误差。</p>
+          <div class="math">L=L_{\rm action}+0.4\,L_{\rm coarse}+L_{\rm vision}</div>
+          <p>前两项按有效动作标量归一。视觉项先分别对两条分支求每帧平均绝对误差，再按有效未来帧求均值。0.4 是这份实验代码的系数。尾部只有动作标签时，视觉项不贡献梯度。</p>
+          <p><b>验收</b>用相同的训练与留出回合，比较动作误差、未来帧误差及闭环任务成功率。要归因于视觉预测，需要固定动作主干和预算，加一组关闭视觉损失的消融。</p>
+        </article>
+      </div>
+      <h3>上线前的反例 · 能生成动作，为什么没有一次在线更新？</h3>
+      <p class="evidence"><b>早期仿真实验</b>一次 π0.5 先验适配跑完 450 步后，在 32 次闭环评估里没有成功插入。128 次在线试验也没有正例，这个依赖成功样本的二元学习器没有执行优化器更新。离线几何诊断里，32 次中有 28 次出现接触却未对准入口。</p>
+      <p>这时我会先检查动作覆盖和成功判据，再决定是否增加采样并行度。给一个已知可行的校正做诊断上界，用零修正作基线，并记录回放里出现第一个正例的时间。模拟器真值只用于离线诊断。后续机队实验使用了标定控制器和独立协议，不能把两组数字直接当成同一训练曲线。</p>
+      <div class="nexts">
+        <a href="https://yunhe12x.github.io/post-training-101/?lang=zh#robotics">具身后训练 · 如何处理接管与残差？ →</a>
+        <a href="https://yunhe12x.github.io/post-training-101/?lang=zh#fleet">并行仿真 · 比较固定预算与首次达标 →</a>
+        <a href="https://yunhe12x.github.io/haokun12x.github.io/systems/inference/vla.html#drift">VLA 推理 · 同一输入，动作为什么偏了？ →</a>
+        <a href="https://yunhe12x.github.io/sensor-to-token/#timing">端侧硬件 · 观测到了多久才被使用？ →</a>
+      </div>
+    </section>
+
+    <section id="choice">
+      <span class="eyebrow">04　/　Engineering decisions</span>
+      <h2>同一套框架如何接住不同的工作负载？</h2>
+      <p>先判断哪个约束决定了下一步。下面是三次设计评审的推演。训练目标、样本顺序、数值精度和总有效预算保持一致，每次只改一个系统变量。链接可直达负责该决策的框架代码。</p>
+      <div class="decisions">
+        <article>
+          <span>场景 A　/　多视角视频变长</span>
+          <h3>一条样本就把卡撑满了</h3>
+          <p>用同一模型把视觉长度减半，查看注意力、MLP 激活与词表头的峰值。若单条长序列是瓶颈，先考虑变长注意力、选择性重计算和 CP。若单层权重仍无法驻留，再考虑 TP。把视觉塔和解码器放到不同 PP 级时，要按图像张数和 token 长度看各级耗时。</p>
+          <p><b>代价</b>CP 增加 K/V 的交换，TP 引入层内通信，PP 有填充与排空气泡。用相同全局 token 数验收，并检查首尾位置和跨模态边界。</p>
+          <a href="sources.html?framework=megatron#context">Megatron · 长序列切分路径 →</a>
+        </article>
+        <article>
+          <span>场景 B　/　从冻结切到全参数</span>
+          <h3>第一次 optimizer.step 才耗尽显存</h3>
+          <p>先量化可训练参数、FP32 主权重和两份矩估计，核对首次更新时是否延迟分配了优化器状态。如果参数可驻留，先估 ZeRO-1 或 2 的收益。若还需要切参数，比较 ZeRO-3 的预取、持久化阈值与 CPU 卸载成本。</p>
+          <p><b>代价</b>静态状态降下来，参数聚集的临时峰值仍可能超限。逐层查看取参和释放，再看每次迭代暴露的等待时间。</p>
+          <a href="sources.html?framework=deepspeed#shard">DeepSpeed · 梯度与参数分片 →</a>
+        </article>
+        <article>
+          <span>场景 C　/　视觉主干和多个动作头</span>
+          <h3>模型结构常换，怎么验证每次改动？</h3>
+          <p>若已有原生 PyTorch 训练循环，可从 FSDP2 的逐块分片开始。先包叶子块再包根模块，分片后创建优化器。让不同副本按相同顺序运行需要通信的模块。某个头没有有效标签时，单独区分零损失、无梯度以及是否应应用权重衰减。</p>
+          <p><b>代价</b>模块划分过细会产生碎小通信，过粗会抬高瞬时显存。比较不同分组的峰值与步时，恢复后对照下一批动作标签和参数增量。</p>
+          <a href="sources.html?framework=fsdp2#communication">FSDP2 · 模块边界与通信 →</a>
+        </article>
+      </div>
+      <aside class="callout">
+        <strong>如果同一批数据在两个环境下算出了不同结果</strong>
+        <p>固定四条 PPO 样本，首步损失都是 0.109375。改动一个标准差分母，首个参数的更新方向就变了。再把同一组权重放回 GPU，检查同一后端自身能否重复。</p>
+        <div class="nexts"><a href="parity.html#replay">JAX 与 PyTorch 逐步对照 →</a><a href="determinism.html">同一批 32 个回合的 GPU 审计 →</a><a href="fusion.html">融合算子的寻址与反向 →</a></div>
+      </aside>
+      <h3 id="resume">把改动带回长作业，再验一次</h3>
+      <ol class="trace">
+        <li><a href="../index.html#note/resume">恢复样本顺序</a><p>在相同更新步截断。一条运行连续训练，另一条从检查点恢复。图文任务核对样本 ID 和抽帧索引，动作任务核对回合 ID、起点、归一化版本和噪声种子。预取到的样本不等于训练器已消费的样本。</p></li>
+        <li><a href="sources.html#checkpoint">恢复分片状态</a><p>分别核对模型、优化器分片、调度器、随机数和数据游标。改变并行布局时，先验证重组张量，再比较下一次更新的损失、梯度与参数增量，允许与数值精度匹配的归约误差。</p></li>
+        <li><a href="../index.html#note/straggler">检查整段吞吐</a><p>对齐最慢一步的数据就绪、前反向与同步时间。报告每秒有效目标和训练墙钟时间。视频项目另报有效帧与截断率，动作项目另报有效控制步与闭环评估。含保存和恢复的整段作业单独计时。</p></li>
+      </ol>
+      <div class="nexts">
+        <a class="next-main" href="sources.html#choose">对照三套框架和固定版本源码 →</a>
+        <a href="../index.html#algorithms">算一遍 ZeRO、GQA、MoE 与 RoPE 的成本 →</a>
+        <a href="index.html">查看千卡异构平台的实际工程案例 →</a>
+      </div>
+    </section>
+    <footer><a href="../index.html#frameworks">← 分布式训练框架</a><a href="#top">回到开头 ↑</a></footer>
+  </main>
+</body>
+</html>

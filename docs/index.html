@@ -4,10 +4,10 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="theme-color" content="#090e14" />
-    <title>千卡训练手记 · Cluster Notes</title>
+    <title>训练框架与 GPU 集群 · 预训练、中训练与研究计算平台</title>
     <meta
       name="description"
-      content="千卡集群上的训练系统工程手记。从预训练、中训练到后训练，用交互式拓扑、并行分组和排障案例理解架构取舍。"
+      content="周涵韬的预训练与中训练框架及集群工程实践。从 Kubernetes 作业调度、GPU 与网络拓扑到训练目标、混合并行和断点恢复。"
     />
     <link rel="icon" href="assets/logo.svg" />
     <link rel="stylesheet" href="assets/site.css" />
@@ -16,6 +16,8 @@
     <script defer src="assets/stages.js"></script>
     <script defer src="assets/topology.js"></script>
     <script defer src="assets/system.js"></script>
+    <script defer src="assets/workload.js"></script>
+    <script defer src="assets/algorithms.js"></script>
     <script defer src="assets/labs.js"></script>
     <script defer src="assets/app.js"></script>
   </head>
@@ -39,12 +41,14 @@
     </svg>
     <header>
       <div class="wrap bar">
-        <a class="logo" href="#top"
-          ><img alt="" width="33" height="33" src="assets/logo.svg" />Cluster Notes</a
-        >
+        <a class="logo" href="https://yunhe12x.github.io/haokun12x.github.io/#training" aria-label="返回周涵韬的工程作品">
+          <img alt="" width="33" height="33" src="assets/logo.svg" />周涵韬 <small>／ 工程作品 ↖</small>
+        </a>
         <nav id="nav" aria-label="主导航">
-          <a href="#top" aria-current="location">概览</a><a href="#case-study">工程案例</a
-          ><a href="#stages">训练阶段</a><a href="#architecture">集群架构</a><a href="#notes">排障手记</a>
+          <a href="#frameworks">训练 101</a>
+          <a href="#stages">训练目标</a><a href="#algorithms">算法取舍</a>
+          <a href="#architecture">集群架构</a>
+          <a href="#case-study">千卡平台</a><a href="#notes">排障手记</a>
         </nav>
         <div class="actions">
           <button class="open-search" aria-label="搜索手记 (Ctrl+K)" title="搜索手记 (Ctrl+K)">
@@ -74,26 +78,18 @@
       <section class="hero">
         <div class="wrap hero-inner">
           <div class="intro">
-            <div class="kicker"><i></i>TRAINING SYSTEMS FIELD NOTES · 1,024-GPU EDITION</div>
-            <h1>千卡训练手记<span>.</span></h1>
-            <p>
-              NV／PPU 异构混训、DeepSpeed 通信重叠与 PB 级确定性数据供给。<br
-                class="desktop"
-              />记录千卡级大模型训练平台的底层架构、算子精度与一线排障复盘。
-            </p>
+            <div class="kicker"><i></i>01 / TRAINING INFRASTRUCTURE</div>
+            <h1>训练框架与集群<span>.</span></h1>
+            <p class="scope">我负责搭建预训练与中训练框架，参与千卡异构平台建设。</p>
+            <p>把同一批样本放到更多卡上，什么时候会更快？从作业排队查到最慢的进程，再用单卡结果校验更新。</p>
             <div class="ctas">
-              <a class="button primary" href="#architecture"
-                >探索集群架构<svg><use href="#arrow" /></svg
-              ></a>
-              <a class="button" href="systems/index.html"
-                ><svg><use href="#book" /></svg>全链路工程案例</a
-              >
+              <a class="button primary" href="systems/cluster.html">GPU 集群调度<svg><use href="#arrow" /></svg></a>
+              <a class="button" href="#frameworks"><svg><use href="#book" /></svg>训练系统 101</a>
             </div>
-            <ul class="hero-specs" aria-label="核心技术覆盖范围">
-              <li><b>4D MESH</b><span>TP · CP · PP · DP</span></li>
-              <li><b>FABRIC</b><span>NVLink · RoCEv2 · PPU</span></li>
-              <li><b>DATA PLANE</b><span>PB 级分层缓存 · 原子游标</span></li>
-              <li><b>PARITY</b><span>FP64 / BF16 / FP8 门禁</span></li>
+            <ul class="hero-specs" aria-label="训练框架专题">
+              <li><a href="systems/index.html"><b>CLUSTER ↗</b><span>千卡异构平台</span></a></li>
+              <li><a href="systems/sources.html"><b>SOURCE ↗</b><span>框架源码对照</span></a></li>
+              <li><a href="systems/debugging.html"><b>DEBUGGING ↗</b><span>排障实验室</span></a></li>
             </ul>
           </div>
           <figure class="machine">
@@ -116,62 +112,166 @@
           </figure>
         </div>
       </section>
-      <section class="wrap section" id="case-study" aria-labelledby="case-heading">
-        <div class="heading case-heading">
-          <div class="heading-title">
-            <h2 id="case-heading">平台工程案例</h2>
-            <span>PLATFORM ARCHITECTURE & BENCHMARKS</span>
-          </div>
-          <a class="button case-link" href="systems/index.html">查看全链路案例 <svg><use href="#arrow" /></svg></a>
+      <section class="wrap section" id="debugging" aria-labelledby="debug-heading">
+        <div class="heading">
+          <h2 id="debug-heading">训练排障实验室</h2>
+          <a class="all-cases" href="systems/debugging.html">查看完整案例 <svg><use href="#arrow" /></svg></a>
         </div>
-        <div class="case-results">
-          <div>
-            <span class="case-value">NV</span>
-            <div class="case-meta">
-              <h3>全 NV 同构对照快于 DeepSpeed 基线</h3>
-              <p>梯度桶反向重排 · ZeRO-3 预取驻留 · TP-Sharded PP 切片 · 静态零拷贝缓冲池</p>
-            </div>
-          </div>
-          <div>
-            <span class="case-value">82%</span>
-            <div class="case-meta">
-              <h3>NV／PPU 混训 · 理论性能上限占比</h3>
-              <p>两级分层 ReduceScatter · 跨后端 RDMA 控制面契约 · 异构算力非均匀 PP 切层</p>
-            </div>
-          </div>
-        </div>
-        <p class="case-caption">项目实测结论。公开版本隐去内部集群标识与未公开基线数字；各专题完整保留通信协议、显存与带宽算式及可复现验收门禁。</p>
-        <div class="case-topics" aria-label="技术专题">
-          <a href="systems/fabric.html"><small>01 / FABRIC</small><strong>异构训练与通信</strong><span>分层张量传输、RDMA 契约与 DeepSpeed 优化</span><svg><use href="#up-right" /></svg></a>
-          <a href="systems/precision.html"><small>02 / NUMERICS</small><strong>全栈算子精度</strong><span>在线 Softmax 复现、FP8/BF16 合同与多卡归约</span><svg><use href="#up-right" /></svg></a>
-          <a href="systems/data.html"><small>03 / DATA PLANE</small><strong>PB 级数据供给</strong><span>四层存储带宽预算、无状态打乱与原子游标</span><svg><use href="#up-right" /></svg></a>
-          <a href="systems/speculative.html"><small>04 / GENERATION</small><strong>草稿与推测解码</strong><span>EAGLE-3/MTP、KV 事务回滚与 Roofline 拐点</span><svg><use href="#up-right" /></svg></a>
+        <div class="debug-cases">
+          <a href="systems/ebpf.html" data-terms="linux bpf ebpf cgroup sched_switch sched_wakeup newfstatat DataLoader 共享存储 事件 丢样 调度 延迟 直方图 P95"><small>01　/　Linux · eBPF</small><strong>同样等了 8.4 ms，线程是睡着了，还是在排队？</strong><span>沿调度事件还原等待 ↗</span></a>
+          <a href="systems/fusion.html" data-terms="biren 壁仞 国产卡 异构 PPU 算子融合 SwiGLU stride 行距 梯度 布局 SUPA"><small>02　/　壁仞 · SwiGLU</small><strong>只改第一个 token，为什么第二个也变了？</strong><span>从融合算子查到寻址 ↗</span></a>
+          <a href="systems/parity.html" data-terms="jax pytorch torch optax ppo VJP AdamW 精度 迁移 学习 对齐 标准差 ddof 优化器 参数恢复"><small>03　/　JAX · PyTorch</small><strong>损失相同，参数为什么朝相反方向更新？</strong><span>重放 16 步训练 ↗</span></a>
+          <a href="systems/determinism.html" data-terms="cuDNN GPU 确定性 复现 精度 归约 pooling 反向 KL PPO π0.5 具身 机器人"><small>04　/　GPU · PPO</small><strong>同一批轨迹，第一次更新为什么就分开了？</strong><span>追踪池化反向的梯度 ↗</span></a>
+          <a class="vla-story" href="https://yunhe12x.github.io/haokun12x.github.io/systems/inference/vla.html" data-terms="VLA 3 倍 美的 torch.compile profiler nsys nsight hook triton 漂移 推理 性能 动作 精度 对齐"><small>05　/　美的 · VLA</small><strong>编译后动作偏了，怎样把单步舍入和缓冲区漏写区分开？</strong><span>查看 Profiler 与 GPU 复算 ↗</span></a>
         </div>
       </section>
-      <section class="wrap section" id="stages">
+      <section class="wrap section" id="frameworks" aria-labelledby="paths-heading">
         <div class="heading">
-          <h2>训练阶段</h2>
-          <span>TRAINING STAGES</span>
+          <h2 id="paths-heading">训练系统 101 · 从公式到框架源码</h2>
+          <span>TRAINING SYSTEMS 101</span>
         </div>
-        <div class="stages">
-          <a class="stage pre" href="#stage/pre">
+        <div class="paths">
+          <div class="path-row">
+            <h3><small>01　/　多模态</small>RoboGolf 击球决策</h3>
+            <a href="systems/training-101.html#multimodal"><small>预训练</small>场地图如何配对文本？</a>
+            <a href="systems/training-101.html#visual-budget"><small>中训练</small>多看几帧会截掉回答吗？</a>
+            <a href="https://yunhe12x.github.io/post-training-101/?lang=zh#multimodal"><small>后训练</small>两种击球建议如何比较？</a>
+          </div>
+          <div class="path-row">
+            <h3><small>02　/　具身</small>双臂 USB 插接</h3>
+            <a href="systems/training-101.html#embodied"><small>预训练</small>回合末尾的动作算几步？</a>
+            <a href="systems/training-101.html#experts"><small>中训练</small>学动作还是同时预测画面？</a>
+            <a href="https://yunhe12x.github.io/post-training-101/?lang=zh#robotics"><small>后训练</small>人工接管后怎样回放？</a>
+          </div>
+          <div class="path-foot">
+            <a href="systems/training-101.html#gradient">运行梯度反例 · 相同 loss，反向更新 →</a>
+            <a href="systems/sources.html#trace">对照源码 · Megatron / DeepSpeed / FSDP2 →</a>
+          </div>
+        </div>
+        <p class="path-note">沿一行读完同一个任务，观察训练目标改变后哪些数据还能继续用。论文与仿真记录、由场景延伸出的训练方案在各章单独标注。</p>
+      </section>
+      <section class="wrap section" id="stages" aria-labelledby="stage-heading">
+        <div class="heading">
+          <h2 id="stage-heading">从训练目标到系统实现</h2>
+          <span>OBJECTIVE → RUNTIME</span>
+        </div>
+        <div class="stages" aria-label="选择训练阶段">
+          <a class="stage pre" id="pretraining" href="#pretraining" aria-controls="pre-lab" aria-current="true">
             <small>01 <em>/</em> PRE-TRAINING</small>
             <h3>预训练</h3>
-            <p>数据管线 · 混合并行<span> · 容错恢复</span></p>
-            <svg class="go"><use href="#arrow" /></svg>
+            <p>多卡分担计算，谁决定梯度权重？</p>
           </a>
-          <a class="stage mid" href="#stage/mid">
+          <a class="stage mid" id="midtraining" href="#midtraining" aria-controls="mid-lab">
             <small>02 <em>/</em> MID-TRAINING</small>
             <h3>中训练</h3>
-            <p><span>领域配比 · </span>长上下文 · 显存优化</p>
-            <svg class="go"><use href="#arrow" /></svg>
+            <p>拉长上下文，一步能装下多少序列？</p>
           </a>
-          <a class="stage post" href="#stage/post">
-            <small>03 <em>/</em> POST-TRAINING</small>
-            <h3>后训练</h3>
-            <p>指令微调 · 强化学习<span> · 训推一致性</span></p>
-            <svg class="go"><use href="#arrow" /></svg>
-          </a>
+        </div>
+        <div id="pre-lab" class="workload pre" role="region" aria-labelledby="pre-lab-title">
+          <div class="derivation">
+            <small>01 / NEXT-TOKEN PREDICTION</small>
+            <h3 id="pre-lab-title">每个有效 token 占多大权重？</h3>
+            <p>把场地问答按条数平分到两张卡，一张卡上大多是短回答。直接平均两个局部 loss 会让短回答权重偏高。若目标是所有有效 token 等权，分母就要跨副本、跨累积微批统计。</p>
+            <div class="equation" aria-label="全局平均损失等于所有有效目标的负对数概率之和除以有效目标数">
+              ℒ = −∑<sub>i</sub> m<sub>i</sub> log p<sub>θ</sub>(x<sub>i</sub> | x<sub>&lt;i</sub>) / ∑<sub>i</sub> m<sub>i</sub>
+            </div>
+            <dl>
+              <dt>组批</dt><dd>分词后对齐输入与下一位标签。用 m 标记有效目标，排除填充及需要隔离的跨文档预测。</dd>
+              <dt>反传</dt><dd>若 DDP 在 D 个副本间取梯度均值，各副本将本地损失之和乘以 D / 全局有效数。累积时只归一化一次。</dd>
+              <dt>验证</dt><dd>固定样本与参数，将单卡梯度和分布式聚合结果逐层对照。再从检查点恢复，核对下一批样本 ID。</dd>
+            </dl>
+            <details class="contract">
+              <summary>从损失函数找到框架接口</summary>
+              <p><code>labels → valid_count</code>　标签只移位一次。按更新步累计各微批的有效数，再跨数据副本求和。</p>
+              <p><code>loss_sum → backward()</code>　若某个副本没有有效标签，仍用可求导的零参与同步。全局为空时，所有副本一致跳过参数和调度器更新。</p>
+            </details>
+            <div class="related"><a href="#stage/pre">预训练流程 →</a><a href="systems/training-101.html#gradient">复算梯度 ↗</a><a href="systems/precision.html#distributed">分布式损失 ↗</a><a href="systems/sources.html#loss">追踪归约源码 ↗</a><a href="#note/resume">断点恢复 →</a></div>
+          </div>
+          <div class="workbench">
+            <div class="line"><h3>两个副本的损失如何合并？</h3><span class="simulation">数值示例</span></div>
+            <p>设 A、B 的本地平均损失分别为 2 和 4。拖动 B 的有效长度，比较按副本和按 token 求平均的差别。</p>
+            <div class="token-row"><span>副本 A</span><div class="token-track" aria-hidden="true"><i></i></div><strong>4,096</strong></div>
+            <div class="token-row"><span>副本 B</span><div class="token-track" aria-hidden="true"><i id="valid-bar"></i></div><output for="valid-b" id="valid-count"></output></div>
+            <input type="range" id="valid-b" aria-label="副本 B 的有效 token 数" min="512" max="4096" step="512" value="1024">
+            <div class="reading" aria-live="polite">
+              <div><span>副本均值再平均</span><strong>3.000</strong></div>
+              <div><span>按有效 token 平均</span><strong id="loss-global"></strong></div>
+            </div>
+            <p id="loss-insight"></p>
+          </div>
+        </div>
+        <div id="mid-lab" class="workload mid" role="region" aria-labelledby="mid-lab-title" hidden>
+          <div class="derivation">
+            <small>02 / LONG-CONTEXT CONTINUATION</small>
+            <h3 id="mid-lab-title">同样的 token 数，注意力要多算多少？</h3>
+            <p>把单帧场地问答换成带轨迹的视频后，输入预算相同，步时却变长。先固定领域配比，只改变窗口。完整因果注意力下，每条长度为 L 的序列有 L(L+1)/2 个可见位置对。</p>
+            <div class="equation">每步位置对数 = N<sub>tokens</sub> × (L + 1) / 2</div>
+            <dl>
+              <dt>数据</dt><dd>按长度分桶，以各篇可见位置对数之和估算计算量。短文打包保留文档边界，并检查位置编号与掩码。</dd>
+              <dt>并行</dt><dd>CP 切分序列，减少本地激活，同时要交换远端 K/V。固定卡数时数据副本随之减少，重新计算累积微批数。</dd>
+              <dt>验证</dt><dd>改变前文档内容，后文档 logits 应保持一致。再按位置和长度评测检索能力，并复测通用语料，检查遗忘。</dd>
+            </dl>
+            <details class="contract">
+              <summary>从注意力找到框架接口</summary>
+              <p><code>cu_seqlens → attention</code>　打包两条长度为 3、5 的文档时，传入边界 [0, 3, 8]。隔离后的因果注意力有 6 + 15 = 21 个位置对，整行计算则有 36 个。</p>
+              <p><code>position_ids → RoPE</code>　位置编号跟随原序列分到各卡。切换 CP 分片后，核对相同输入位置的 logits 和梯度。只重设位置编号无法隔离文档。</p>
+            </details>
+            <div class="related"><a href="#stage/mid">中训练流程 →</a><a href="systems/training-101.html#mixture">视频混合配比 ↗</a><a href="#note/packing">文档隔离 →</a><a href="systems/sources.html#context">长序列源码 ↗</a><a href="#note/context">显存峰值 →</a></div>
+          </div>
+          <div class="workbench">
+            <div class="line"><h3>固定每步 4,194,304 个输入 token</h3><span class="simulation">预算推演</span></div>
+            <p>1,024 卡，TP 8、PP 4，每副本每微批一条等长序列，无填充。保持输入预算不变，观察并行与累积的取舍。</p>
+            <div class="budget-options" role="group" aria-label="序列长度"><span>窗口</span>
+              <button data-window="4096">4K</button><button data-window="16384">16K</button><button data-window="32768">32K</button><button data-window="131072">128K</button>
+            </div>
+            <div class="budget-options" role="group" aria-label="上下文并行度"><span>CP</span>
+              <button data-cp="1">1</button><button data-cp="2">2</button><button data-cp="4">4</button><button data-cp="8">8</button>
+            </div>
+            <div class="reading" aria-live="polite">
+              <div><span>每步序列数</span><strong id="seq-count"></strong></div>
+              <div><span>位置对数 / 4K 基准</span><strong id="pair-cost"></strong></div>
+              <div><span>数据副本 DP</span><strong id="replicas"></strong></div>
+              <div><span>每副本累积微批</span><strong id="accum"></strong></div>
+            </div>
+            <p id="budget-insight"></p>
+            <a id="apply-mesh" href="#architecture">将配置带入通信组映射 ↓</a>
+          </div>
+        </div>
+      </section>
+      <section class="wrap section" id="algorithms" aria-labelledby="alg-heading">
+        <div class="heading">
+          <h2 id="alg-heading">算法如何改变系统</h2>
+          <span>ALGORITHM → SYSTEM COST</span>
+        </div>
+        <p class="alg-caption">更新时显存耗尽，先检查 AdamW。长序列搬运太多，查 GQA。进程等待时间失衡，查 MoE。跨块输出变化，查 RoPE。以下四组对照独立使用构造数据。</p>
+        <div id="alg-choices" role="group" aria-label="选择算法">
+          <button data-alg="zero" aria-pressed="true">AdamW / ZeRO</button>
+          <button data-alg="gqa" aria-pressed="false">GQA</button>
+          <button data-alg="moe" aria-pressed="false">MoE</button>
+          <button data-alg="rope" aria-pressed="false">RoPE</button>
+        </div>
+        <div class="workload pre" id="alg-detail">
+          <div class="derivation">
+            <h3 id="alg-question"></h3>
+            <p id="alg-scenario"></p>
+            <dl>
+              <dt>算法</dt><dd id="alg-math"></dd>
+              <dt>框架</dt><dd id="alg-runtime"></dd>
+              <dt>核对</dt><dd id="alg-check"></dd>
+            </dl>
+            <div class="related"><a id="alg-chapter"></a><a id="alg-example"></a><a id="alg-source" target="_blank" rel="noopener"></a></div>
+          </div>
+          <div class="workbench">
+            <h3 id="alg-label"></h3>
+            <p id="alg-model"></p>
+            <div id="alg-params" role="group" aria-labelledby="alg-label"></div>
+            <div class="reading" aria-live="polite">
+              <div><span id="alg-name-a"></span><strong id="alg-value-a"></strong></div>
+              <div><span id="alg-name-b"></span><strong id="alg-value-b"></strong></div>
+            </div>
+            <p id="alg-effect"></p>
+            <div class="alg-counter"><b>什么结果会改变判断？</b><p id="alg-reject"></p></div>
+          </div>
         </div>
       </section>
       <section class="wrap section" id="architecture">
@@ -189,7 +289,7 @@
               <span class="simulation">参考架构</span>
             </div>
             <div class="graph" role="group" aria-label="选择训练系统模块"></div>
-            <p>预训练和中训练从数据清单读入样本。在线强化学习沿紫色链路将轨迹送回训练引擎。</p>
+            <p>选择模块查看输入输出。紫色路径展示如何用检查点做回归评测，再调整下一轮语料与长度配比。指标和阈值均为参考示例。</p>
           </div>
           <div class="node-info" aria-live="polite"></div>
         </div>
@@ -201,7 +301,7 @@
                 <svg><use href="#reset-icon" /></svg>重置
               </button>
             </div>
-            <p>分配 1,024 张 GPU，观察同一个 rank 的通信组如何变化。</p>
+            <p>固定 1,024 张 GPU。把 CP 从 1 提到 4，先预测会少几个数据副本，再切到 DP 高亮检查。每台节点八张卡，跨节点的组还要核对实际互联。</p>
             <div id="params"></div>
             <div class="dp">数据并行 <b>DP</b><strong id="dp"></strong></div>
             <code id="formula"></code>
@@ -245,6 +345,40 @@
           </div>
         </div>
       </section>
+      <section class="wrap section" id="case-study" aria-labelledby="case-heading">
+        <div class="heading case-heading">
+          <div class="heading-title">
+            <h2 id="case-heading">千卡平台案例</h2>
+            <span>CLUSTER ENGINEERING</span>
+          </div>
+          <a class="button case-link" href="systems/index.html">查看平台架构 <svg><use href="#arrow" /></svg></a>
+        </div>
+        <div class="case-results">
+          <div>
+            <span class="case-value">NV</span>
+            <div class="case-meta">
+              <h3>全 NV 同构对照的有效吞吐高于 DeepSpeed 基线</h3>
+              <p>对齐数据与拓扑，调整梯度桶、参数预取和流水线传输。</p>
+            </div>
+          </div>
+          <div>
+            <span class="case-value">82%</span>
+            <div class="case-meta">
+              <h3>NV／PPU 混训的关键路径效率</h3>
+              <p>固定混合布局下，理想关键路径耗时 ÷ 实测步时。<a href="systems/fabric.html#efficiency">查看分母 ↗</a></p>
+            </div>
+          </div>
+        </div>
+        <p class="case-caption">以上为团队结果，实际配比和日志未公开。下面沿一条作业查六个位置。没有拿到节点先看队列和调度，拿到了却没有首步再看运行时，进入训练后分开验证通信、算子和数据供给。</p>
+        <div class="case-topics" aria-label="技术专题">
+          <a href="systems/cluster.html"><small>01 / SCHEDULING</small><strong>作业与集群调度</strong><span>用 Rust 验证配额、成组放置与抢占，复盘首批数据阻塞</span><svg><use href="#up-right" /></svg></a>
+          <a href="systems/cluster-sources.html"><small>02 / KUBERNETES</small><strong>从 Job 到八个进程</strong><span>沿 API Server、调度插件和 kubelet 读源码</span><svg><use href="#up-right" /></svg></a>
+          <a href="systems/node-runtime.html"><small>03 / NODE RUNTIME</small><strong>容器运行时与训练网络</strong><span>从 containerd 到 CNI、设备直通与 NUMA 亲和性</span><svg><use href="#up-right" /></svg></a>
+          <a href="systems/fabric.html"><small>04 / FABRIC</small><strong>异构训练与通信</strong><span>分层张量传输、RDMA 契约与 DeepSpeed 优化</span><svg><use href="#up-right" /></svg></a>
+          <a href="systems/precision.html"><small>05 / NUMERICS</small><strong>全栈算子精度</strong><span>在线 Softmax 复现、FP8/BF16 精度验证与多卡归约</span><svg><use href="#up-right" /></svg></a>
+          <a href="systems/data.html"><small>06 / DATA PLANE</small><strong>PB 级数据供给</strong><span>四层存储带宽预算、无状态打乱与原子游标</span><svg><use href="#up-right" /></svg></a>
+        </div>
+      </section>
       <section class="wrap section" id="notes">
         <div class="heading">
           <h2>排障手记</h2>
@@ -257,11 +391,16 @@
           </button>
         </div>
         <div id="entries"></div>
+        <aside class="handoff" id="post-training" aria-label="后训练专题">
+          <div><small>NEXT / POST-TRAINING</small><h3>当模型开始生成自己的训练数据</h3>
+          <p>接下来要追踪每条轨迹的策略版本、奖励与行为概率。去后训练专题看采样、评分和训练怎样协同。</p></div>
+          <a class="button" href="https://yunhe12x.github.io/post-training-101/?lang=zh#loop">后训练系统 <svg><use href="#up-right" /></svg></a>
+        </aside>
       </section>
     </main>
     <footer>
       <div class="wrap">
-        <span>Cluster Notes <b>/</b> 训练系统工程手记</span><a href="#top">回到顶部 ↑</a>
+        <a href="https://yunhe12x.github.io/haokun12x.github.io/#training">← 周涵韬的工程作品</a><a href="#top">回到顶部 ↑</a>
       </div>
     </footer>
     <dialog id="reader" aria-labelledby="title">
@@ -281,8 +420,8 @@
           id="query"
           type="search"
           autocomplete="off"
-          placeholder="搜索手记、技术关键词…"
-          aria-label="搜索手记"
+          placeholder="搜索案例、手记和技术关键词…"
+          aria-label="搜索案例与手记"
           autofocus
         /><button class="square dismiss" aria-label="关闭">
           <svg><use href="#close" /></svg>

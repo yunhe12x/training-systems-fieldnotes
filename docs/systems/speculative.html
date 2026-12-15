@@ -5,52 +5,53 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#060a0f">
   <meta name="description" content="从在线后训练策略发布，到草稿模型选型（EAGLE-3/MTP/独立小模型）、无损拒绝采样、PagedAttention KV 回滚事务、Roofline 批量拐点与上线验收。">
-  <title>草稿模型与推测解码 · Cluster Notes</title>
+  <title>草稿模型与推测解码 · 训练框架</title>
   <link rel="icon" href="../assets/logo.svg">
   <link rel="stylesheet" href="../assets/deep-dive.css">
   <script defer src="../assets/speculative.js"></script>
 </head>
 <body>
   <header class="deep-bar"><div>
-    <a class="deep-brand" href="../index.html"><img src="../assets/logo.svg" alt="" width="28" height="28">Cluster Notes</a>
-    <nav aria-label="主导航"><a href="index.html">工程案例</a><a href="fabric.html">异构训练</a><a href="precision.html">算子精度</a><a href="data.html">PB 级数据</a></nav>
+    <a class="deep-brand" href="../index.html"><img src="../assets/logo.svg" alt="" width="28" height="28">训练框架</a>
+    <nav aria-label="主导航"><a href="https://yunhe12x.github.io/haokun12x.github.io/#training">个人主页 ↖</a><a href="index.html">工程案例</a><a href="https://yunhe12x.github.io/post-training-101/?lang=zh#loop">后训练系统 ↗</a></nav>
   </div></header>
   <main class="deep-wrap">
     <section class="deep-hero">
       <p class="eyebrow">04 / GENERATION RUNTIME & SPECULATIVE DECODING</p>
-      <h1>草稿模型与推测解码</h1>
-      <p class="deep-lead">在线强化学习长思维链采样、离线评测与线上服务共享同一套生成基础设施。接入草稿模型后，目标模型用单次并行前向同时验证多个候选 token，打破自回归解码的内存带宽墙。本专题深入拒绝采样数学校正、PagedAttention KV 块提交/回滚事务、EAGLE-3／MTP 工程选型以及 Roofline 批量拐点熔断机制。</p>
+      <h1>草稿接受了四步，为什么生成反而慢了？</h1>
+      <p class="deep-lead">给长输出采样加一个草稿模型，先证明拒绝后的 token 仍来自目标分布，再看每轮提交的进度能否抵消提议和验证成本。两个问题可以用同一轮四个候选分开检查。</p>
       <div class="spec-strip" aria-label="推测解码工程规格">
         <div><small>DISTRIBUTION</small><strong>Lossless Target p(x)</strong><span>min(1, p/q) + 残差分布重采样</span></div>
         <div><small>KV TRANSACTION</small><strong>Block Table Rollback</strong><span>committed_len 隔离临时后缀</span></div>
         <div><small>DRAFT FAMILIES</small><strong>EAGLE-3 / MTP / NGram</strong><span>特征接口版本化 · 树状掩码</span></div>
-        <div><small>SERVING GUARD</small><strong>Roofline Auto-Bypass</strong><span>高并发/低接受率自动回退</span></div>
+        <div><small>MEASURE</small><strong>每个提交 token 的代价</strong><span>按并发和长度对照普通解码</span></div>
       </div>
     </section>
 
     <nav class="deep-nav" aria-label="本页目录">
       <a href="#scenario">01 在线 RL 采样场景</a>
       <a href="#verify">02 验证、采样与 KV 事务</a>
-      <a href="#drafts">03 草稿方案深度选型</a>
-      <a href="#release">04 双工件版本契约</a>
-      <a href="#gain">05 Roofline 收益拐点</a>
+      <a href="#drafts">03 草稿方案选型</a>
+      <a href="#release">04 配对发布</a>
+      <a href="#gain">05 盈亏边界</a>
       <a href="#rollout">06 上线验收与熔断</a>
     </nav>
 
     <article>
       <section id="scenario">
-        <h2>01 · 在线后训练的长输出生成瓶颈</h2>
-        <p>在代码生成与数学长思维链（8K–32K CoT）在线 RL 训练中，超过 65%–80% 的端到端墙钟时间消耗在 Rollout 采样解码阶段。自回归逐 token 解码每次只算 1 个 token 却要把几十 GB 的模型权重从 HBM 搬进片上 SRAM 一遍，算术强度（Arithmetic Intensity）极低，GPU Tensor Core 长期处于严重的 <strong>Memory-Bandwidth Bound（访存受限）</strong> 状态。而粗暴拉大并发 batch 虽然能凑算力，又会令大量长轨迹积压在队列里导致策略版本过旧（详见 <a href="../index.html#note/rollout">策略滞后手记</a>）。</p>
-        <div class="callout"><p><strong>项目范围与演示说明</strong>：平台工程范围覆盖多种草稿模型与 Speculative Decoding 在采样与生成端的统一接入。下文结合交互事务演练、PyTorch 拒绝采样代码与 Roofline 单请求/多并发模型，完整说明正确性与性能验收边界。</p></div>
+        <h2>01 · 学习器在等轨迹，是否值得给生成端加模型？</h2>
+        <p>假设在线代码任务的长回答拖晚了更新。先把请求按输入长度、输出长度和策略版本分桶，分别量排队、首个 token、后续解码、打分和等待同组完成的时间。若真正卡在奖励计算，即使解码快一倍，学习器也未必更早开始。</p>
+        <p>若解码确实占主要时间，先对同一批提示开关草稿，保持目标模型和采样配置固定。比较第一条和最后一条轨迹的完成时间，以及有多少条因<a href="../index.html#note/rollout">策略滞后</a>被丢弃。只看生成 token/s 会把无效工作也算进去。</p>
+        <div class="callout"><p><strong>项目与推演的边界</strong>　这里讨论的是平台接入草稿模型后，怎样检验生成正确性与有效吞吐。下文的四个候选、概率、版本号和成本来自参考算例。并列比较的方案不代表全部有生产部署或实测收益。</p></div>
         <div class="split">
-          <div class="plate"><h3>严格绑定输入契约</h3><p>发布清单一次性锁定目标策略 <code>target_revision</code>、草稿工件 <code>draft_revision</code>、分词器哈希、聊天模板哈希、采样超参（<code>temperature / top_p / top_k</code>）及上下文上限。评测与 RL 评分端额外锁定可复现 <code>task_id</code> 与 <code>scorer_version</code>。</p></div>
-          <div class="plate"><h3>精确轨迹与观测交付</h3><p>按最终已提交序列记录 <code>response_ids</code>、生成启动时刻绑定的 <code>policy_version</code>、严格对齐目标采样分布的 <code>behavior_logp[]</code>、停止原因与有效掩码；运行监控实时上报提议深度 <code>k</code>、条件接受率 <code>α</code>、平均接受前缀长度与回退原因。</p></div>
+          <div class="plate"><h3>比较前固定哪些输入</h3><p>发布清单一次性锁定目标策略 <code>target_revision</code>、草稿工件 <code>draft_revision</code>、分词器哈希、聊天模板哈希、采样超参（<code>temperature / top_p / top_k</code>）及上下文上限。评测与 RL 评分端额外锁定可复现 <code>task_id</code> 与 <code>scorer_version</code>。</p></div>
+          <div class="plate"><h3>哪些 token 进入训练</h3><p>按最终已提交序列记录 <code>response_ids</code>、生成启动时刻绑定的 <code>policy_version</code>、严格对齐目标采样分布的 <code>behavior_logp[]</code>、停止原因与有效掩码；运行监控实时上报提议深度 <code>k</code>、条件接受率 <code>α</code>、平均接受前缀长度与回退原因。</p></div>
         </div>
       </section>
 
       <section id="verify">
         <h2>02 · 一轮验证中，哪些 Token 与 KV Block 可以提交？</h2>
-        <p>推测解码把原本串行的 `k+1` 次访存合并为一次小批量并行验证前向（类似一次长度为 `k+1` 的微型 Prefill），在不增加 HBM 权重读取次数的情况下一次产出多步 logits。但任何草稿错误位置的后续候选都基于错误的上下文生成，<strong>必须连同其临时 KV Cache 一起原子回滚</strong>。</p>
+        <p>草稿连续提出 A、B、X、D。对照下面的两种情况。若目标在第三位改成 C，第四位 D 的条件前缀是 ABX，不能把它当成 ABC 后面的预测。若四位都通过，目标还可以提供第五个位置的分布。</p>
 
         <figure class="diagram-plate">
           <svg viewBox="0 0 960 225" role="img" aria-label="推测解码与 PagedAttention KV 块事务流程图">
@@ -66,14 +67,14 @@
               <rect x="256" y="20" width="218" height="122" rx="10" fill="#0c1b22" stroke="#3c8a7e"/>
               <text x="268" y="42" fill="#52dfc0" font-size="10.5" font-weight="700">2 · TARGET PARALLEL VERIFY</text>
               <text x="268" y="62" fill="#eef5fc" font-family="sans-serif" font-size="13" font-weight="700">目标模型单次并行前向</text>
-              <text x="268" y="84" fill="#9fb5c9" font-size="10.5">1 次 HBM 权重读取算 k+1 位</text>
+              <text x="268" y="84" fill="#9fb5c9" font-size="10.5">并行验证多个候选位置</text>
               <text x="268" y="102" fill="#9fb5c9" font-size="10.5">产出 p₁, p₂, p₃, p₄, p₅</text>
               <text x="268" y="124" fill="#52dfc0" font-size="10">树状草稿需传自定义 Bitmask</text>
 
               <rect x="512" y="20" width="208" height="122" rx="10" fill="#131324" stroke="#6c599c"/>
               <text x="524" y="42" fill="#c7a9ff" font-size="10.5" font-weight="700">3 · REJECTION SAMPLING</text>
               <text x="524" y="62" fill="#eef5fc" font-family="sans-serif" font-size="13" font-weight="700">无损分布校正判据</text>
-              <text x="524" y="84" fill="#d2c6f0" font-size="10.5">u ~ U(0,1) ≤ p(xᵢ)/q(xᵢ)</text>
+              <text x="524" y="84" fill="#d2c6f0" font-size="10.5">u ~ U(0,1) &lt; min(1, p/q)</text>
               <text x="524" y="102" fill="#f2a96b" font-size="10.5">x₃ 拒绝 → 抽 norm(p−q)₊=C</text>
               <text x="524" y="124" fill="#c7a9ff" font-size="10">输出严格服从目标分布 p</text>
 
@@ -81,19 +82,19 @@
               <text x="770" y="42" fill="#52dfc0" font-size="10.5" font-weight="700">4 · KV COMMIT / ROLLBACK</text>
               <text x="770" y="62" fill="#eef5fc" font-family="sans-serif" font-size="13" font-weight="700">块表指针原子推进</text>
               <text x="770" y="84" fill="#52dfc0" font-size="10.5">Commit: A, B, C (+3)</text>
-              <text x="770" y="102" fill="#f2a96b" font-size="10.5">Free Slot: X, D 立即回收</text>
+              <text x="770" y="102" fill="#f2a96b" font-size="10.5">隔离 X、D，完成后再复用</text>
               <text x="770" y="124" fill="#9fb5c9" font-size="10">写 behavior_logp = log p</text>
 
               <!-- Bottom state bar -->
               <rect x="14" y="164" width="932" height="44" rx="8" fill="#091119" stroke="#2c4456"/>
               <text x="28" y="191" fill="#d9b372" font-size="11" font-weight="700">PAGED KV INVARIANT:</text>
-              <text x="180" y="191" fill="#c7d6e4" font-size="11">committed_len 仅随验证通过前缀推进 · 替换 token C 的 KV 若未写入则随下轮前缀补齐 · 递归/SSM 模型须同步回滚隐藏状态快照</text>
+              <text x="180" y="191" fill="#c7d6e4" font-size="11">已提交文本可能比已计算的 KV 多一个 token · 下轮补齐 C 的 KV · 循环状态也要回到有效前缀</text>
             </g>
             <line x1="218" y1="81" x2="253" y2="81" stroke="#52dfc0" stroke-width="1.8" marker-end="url(#sa-m)"/>
             <line x1="474" y1="81" x2="509" y2="81" stroke="#52dfc0" stroke-width="1.8" marker-end="url(#sa-m)"/>
             <line x1="720" y1="81" x2="755" y2="81" stroke="#52dfc0" stroke-width="1.8" marker-end="url(#sa-m)"/>
           </svg>
-          <figcaption><strong>推测解码与 PagedAttention KV 块提交/回滚事务</strong><span>无论拒绝发生在第几位，本轮都保证至少推进 1 个目标 token，且输出分布与纯目标模型采样数学等价。</span></figcaption>
+          <figcaption><strong>图中为随机验证，下面先用贪心解码检查状态</strong><span>贪心路径逐位比较目标选择。随机路径比较分布，即使两边首选不同也可能接受。</span></figcaption>
         </figure>
 
         <div class="plate" id="verify-demo">
@@ -113,57 +114,78 @@
           <noscript><p>例中草稿为 A B X D，目标在第三个位置选择 C，最终提交 A B C。X 和后续候选 D 对应的缓存不能进入已提交状态。</p></noscript>
         </div>
 
-        <h3>随机采样下的无损拒绝采样实现（含 RL 行为概率对齐）</h3>
-        <p>令同一前缀上经相同 <code>temperature / top_p / top_k</code> 变换后的草稿分布为 <var>q</var>、目标分布为 <var>p</var>。在线 RL 中极其关键的一条工程铁律：<strong>落盘给学习器的 <code>behavior_logp</code> 必须是经相同采样截断后的目标分布 <code>log p(x)</code>，绝不能混入草稿概率 <code>log q(x)</code></strong>，否则重要性采样比率 <code>ρ_t</code> 会瞬间偏离 1.0。<a href="https://arxiv.org/abs/2211.17192">Leviathan 等人原论文</a></p>
+        <p><strong>如何证明缓存回滚正确？</strong>对 A B C 从头重算一次，与复用 A B、补算 C 后得到的下一步 logits 对照。若只在复用路径偏离，先检查有效长度、位置编码和共享块引用计数。部分块里的 X、D 必须失效，但同块有效前缀不能一起释放。等待设备最后一次使用完成后才可复用物理槽。</p>
+        <h3>为什么拒绝后直接从目标分布重抽会出错？</h3>
+        <p>设同一前缀下只有 A、B 两种选择。目标 p(A) = 20%，草稿 q(A) = 80%。草稿提出 A 时以 1/4 概率接受，提出 B 时总是接受。直接接受已贡献 20% 的 A 和 20% 的 B。剩下的 60% 必须全部补给 B，若从原目标重抽，会又补进 12% 的 A。</p>
+        <div class="plate" id="residual-demo">
+          <div class="spec-metrics">
+            <label for="draft-mass">改变草稿 q(A) <output id="draft-mass-value" for="draft-mass">80%</output>
+              <input type="range" id="draft-mass" min="0" max="100" value="80" step="5">
+            </label>
+            <div><span class="dim">目标 p(A) 固定为 20%</span><p id="mass-outcome" role="status">从目标重抽会得到 32% 的 A。残差校正后为 20%。</p></div>
+          </div>
+          <p id="mass-proof" class="dim">已接受的 A 占 20%，被拒绝总量为 60%，补给 A 的概率质量为 0%。</p>
+        </div>
+        <p>对任意 token x，原样接受的概率质量为 <code>min(p(x), q(x))</code>，缺口为 <code>max(p(x) − q(x), 0)</code>。把所有缺口归一化就是拒绝时的替代分布。这里的 q 必须是实际产生候选的分布，p 是应用温度、截断和语法约束后希望采到的分布。<a href="https://arxiv.org/abs/2211.17192">Leviathan 等人的推测解码算法</a></p>
+        <p>对在线 RL，最终提交的行为分布是 p，记录该位置对应的 <code>log p(x)</code>。学习器若使用未经截断的 logits，还需显式处理分布差异。下面是小词表、单请求的教学实现，假设没有 EOS 或长度提前终止，保留同步读回以便检查。</p>
 
         <div class="code-block">
           <div class="code-head"><span>PYTHON / PYTORCH VERIFIER</span><span>lossless_rejection_sampler.py</span></div>
-          <pre><code>@torch.no_grad()
+          <pre><code>import torch
+
+@torch.no_grad()
 def speculative_verify_step(draft_ids, q_probs, p_probs):
-    """
-    draft_ids: [k]           草稿提议的 k 个候选 token
-    q_probs:   [k, V]        草稿在各步的采样概率分布（已含温度/top-p/语法掩码）
-    p_probs:   [k + 1, V]    目标模型一次并行前向产出的 k+1 步概率分布（相同采样变换）
-    返回: committed_ids, committed_target_logp (直接用于在线 RL behavior_logp)
-    """
+    """单分支示例。q 为 k 行提议分布，p 为同一前缀下的 k+1 行目标分布。"""
+    p_probs, q_probs = p_probs.double(), q_probs.double()
     committed, logps = [], []
     k = len(draft_ids)
+    if p_probs.shape != (k + 1, q_probs.size(-1)) or len(q_probs) != k:
+        raise ValueError("unexpected probability shapes")
+    for probs in (p_probs, q_probs):
+        if not torch.isfinite(probs).all() or (probs &lt; 0).any():
+            raise ValueError("invalid probabilities")
+        mass = probs.sum(dim=-1)
+        if not torch.allclose(mass, torch.ones_like(mass)):
+            raise ValueError("expected normalized rows")
+
     for i in range(k):
-        x = draft_ids[i].item()
-        p_x = p_probs[i, x].clamp_min(1e-12)
-        q_x = q_probs[i, x].clamp_min(1e-12)
-        if torch.rand(1, device=p_probs.device).item() <= (p_x / q_x).clamp_max(1.0).item():
+        x = int(draft_ids[i].item())
+        p_x, q_x = p_probs[i, x], q_probs[i, x]
+        if q_x.item() &lt;= 0:
+            raise ValueError("proposal has zero probability under q")
+        u = torch.rand((), device=p_probs.device, dtype=torch.float64)
+        if u.item() &lt; min(1.0, (p_x / q_x).item()):
             committed.append(x)
             logps.append(torch.log(p_x).item())
-        else:
-            # 拒绝：从归一化残差分布 norm(max(p - q, 0)) 抽替代 token，并截断后续全部草稿
-            residual = (p_probs[i] - q_probs[i]).clamp_min(0.0)
-            res_sum = residual.sum()
-            dist_fix = residual / res_sum if res_sum > 1e-9 else p_probs[i]
-            alt = torch.multinomial(dist_fix, 1).item()
-            committed.append(alt)
-            logps.append(torch.log(p_probs[i, alt].clamp_min(1e-12)).item())
-            return committed, logps  # 立即终止本轮，回收 i..k-1 的临时 KV 块
+            continue
+        residual = (p_probs[i] - q_probs[i]).clamp_min(0.0)
+        if residual.sum().item() &lt;= 0:
+            raise ArithmeticError("rejection without residual mass")
+        # multinomial 接受未归一化权重
+        alt = torch.multinomial(residual, 1).item()
+        committed.append(alt)
+        logps.append(torch.log(p_probs[i, alt]).item())
+        return committed, logps
 
-    # 全部 k 个草稿均被接受：白赚目标模型第 k+1 步产出的额外 1 个 bonus token
     bonus = torch.multinomial(p_probs[k], 1).item()
     committed.append(bonus)
-    logps.append(torch.log(p_probs[k, bonus].clamp_min(1e-12)).item())
+    logps.append(torch.log(p_probs[k, bonus]).item())
     return committed, logps</code></pre>
         </div>
       </section>
 
       <section id="drafts">
-        <h2>03 · 四类草稿方案的生产级工程选型</h2>
+        <h2>03 · 先试哪一种草稿？</h2>
+        <p>先按请求类型建立普通解码基线。若代码中重复片段很多，先用后缀匹配测可复用的长度。若候选几乎都在第一位被拒，再评估小模型或特征头。模型接受率相近时，优先比较显存占用和更新成本。</p>
         <div class="table-scroll" tabindex="0" role="region" aria-label="不同草稿方式对比">
           <table>
             <caption>独立小模型、EAGLE-3、MTP 与 N-gram 在训练平台中的维护成本与隐蔽陷阱</caption>
-            <thead><tr><th>方式</th><th>所需工件与显存开销</th><th>最佳适用场景</th><th>生产落地最容易踩的坑</th></tr></thead>
+            <thead><tr><th>方式</th><th>所需工件与显存开销</th><th>优先尝试的场景</th><th>优先检查的风险</th></tr></thead>
             <tbody>
-              <tr><th scope="row">独立小模型</th><td>独立 Draft Checkpoint（如 0.5B–3B 护航 70B）；需独立 KV Cache 与权重常驻显存。</td><td>目标模型已冻结发布，且同家族有共享分词器的成熟小模型。</td><td>逐 token 核查特殊 token ID、BOS/EOS 与聊天模板；高并发下 Draft 的额外 KV 显存会挤占目标模型批处理容量。</td></tr>
-              <tr><th scope="row">EAGLE-3</th><td>轻量级草稿头，融合目标模型多层中间特征（low/mid/high hidden states）进行自回归草稿树展开。</td><td>追求高接受长度（常达 3.5–5.5 token/轮）且目标模型分布较稳定的代码、推理与对话服务。</td><td>目标权重更新或在线 RL 步进后特征分布会漂移，必须监控接受率衰减；树状草稿需定制 Tree Attention Bitmask 与前缀路径裁剪。</td></tr>
+              <tr><th scope="row">独立小模型</th><td>独立 Draft Checkpoint（如 用 0.5B–3B 模型为 70B 模型提议候选）；需独立 KV Cache 与权重常驻显存。</td><td>目标模型已冻结发布，且同家族有共享分词器的成熟小模型。</td><td>逐 token 核查特殊 token ID、BOS/EOS 与聊天模板；高并发下 Draft 的额外 KV 显存会挤占目标模型批处理容量。</td></tr>
+              <tr><th scope="row">EAGLE-3</th><td>轻量级草稿头，融合目标模型多层中间特征（low/mid/high hidden states）进行自回归草稿树展开。</td><td>能提供目标模型中间特征且分布较稳定的代码、推理与对话服务。</td><td>目标权重更新或在线 RL 步进后特征分布会漂移，必须监控接受率衰减；树状草稿需定制 Tree Attention Bitmask 与前缀路径裁剪。</td></tr>
               <tr><th scope="row">MTP (Multi-Token Prediction)</th><td>基座预训练阶段自带多 token 预测头，随主干 checkpoint 一同训练与导出。</td><td>自研新基座架构，可贯穿预训练、后训练、权重热同步与推理引擎全链路。</td><td>RL 更新主干时若不同步微调 MTP 头，接受率会随策略更新缓慢下降；需校验 TP 切分下的权重映射与预测步偏移。</td></tr>
-              <tr><th scope="row">N-gram / 后缀检索</th><td>零额外参数与零显存开销，直接从 prompt / 已生成上下文构建后缀自动机或哈希表检索候选。</td><td>代码重构编辑、长文档摘要改写、结构化 JSON 填充等高局部复用负载。</td><td>开放式创意问答命中率极低；需为检索设置单步 CPU 微秒预算上限，并支持按请求特征动态关闭。</td></tr>
+              <tr><th scope="row">N-gram / 后缀检索</th><td>无需额外模型权重，仍需为索引和候选分配空间，直接从 prompt / 已生成上下文构建后缀自动机或哈希表检索候选。</td><td>代码重构编辑、长文档摘要改写、结构化 JSON 填充等高局部复用负载。</td><td>开放式创意问答可能命中率较低；需为检索设置单步 CPU 微秒预算上限，并支持按请求特征动态关闭。</td></tr>
             </tbody>
           </table>
         </div>
@@ -171,12 +193,13 @@ def speculative_verify_step(draft_ids, q_probs, p_probs):
       </section>
 
       <section id="release">
-        <h2>04 · 从训练到生成端的双工件版本契约</h2>
+        <h2>04 · 目标策略换了一版，草稿还能沿用吗？</h2>
+        <p>固定提示与解码配置，先让新目标单独生成，再接回旧草稿。若校正后分布一致但接受长度缩短，排查草稿是否已不适配新策略。若连目标单独生成的结果都改变，先对照版本和采样变换。特征头还要核对隐藏层接口，不能只看词表是否相同。</p>
         <ol class="steps">
           <li><strong>冻结目标与无泄漏轨迹采集</strong>：固定目标 checkpoint、分词器与模板。按真实流量分布采样目标输出并完整保留 EOS/停止条件。为 EAGLE-3 采集隐藏状态特征时，若磁盘落盘特征过大（单条 4K 轨迹多层 FP16 特征可达数十 MB），改为仅存可重放 token ID，在草稿训练时在线前向提取目标特征。</li>
           <li><strong>按位置验收接受率，不只看训练 Loss</strong>：独立记录第 1、2、3、4 步候选的条件接受率 <code>α_1..α_k</code>，并重点抽检代码缩进、数字计算与 EOS 位置的接受率回归。</li>
           <li><strong>配对原子发布与热同步</strong>：用同一份 <code>generation_release</code> 清单锁定目标与草稿版本及 runtime 构建号；在途请求走完原版本，新请求调度至已确认加载并完成热身的实例。</li>
-          <li><strong>无状态安全回退</strong>：草稿模块加载异常、策略更新后接受率跌破阈值、或线上并发进入算力受限区时，在<strong>已提交 token 边界（committed_length）</strong>无缝切回同版本目标模型的普通解码，用户与 RL 训练端完全无感知。</li>
+          <li><strong>退回普通解码。</strong>在已提交文本边界停用草稿，确认目标版本、KV 有效长度和待补算 token。若状态不完整，从已提交前缀重建。代价是重新预填和额外延迟。</li>
         </ol>
         <div class="code-block">
           <div class="code-head"><span>YAML / RELEASE & TRAJECTORY CONTRACT</span><span>generation_release_schema.yaml</span></div>
@@ -193,20 +216,27 @@ def speculative_verify_step(draft_ids, q_probs, p_probs):
   cache_layout: "paged_block16_fp16kv"
 
 rollout_record:
-  request_id, policy_version, release_id, prompt_ids, response_ids
-  behavior_logp[], score_version, finish_reason, response_mask[]
-  spec_stats: { proposed_tokens, accepted_tokens, bypass_rounds }</code></pre>
+  request_id: "example-01"
+  policy_version: "target-v12"
+  release_id: "rel_2026_v12_eagle3"
+  prompt_ids: [10]
+  response_ids: [42]
+  behavior_logp: [-1.6094379]    # 示例 p = 0.2
+  score_version: "example-v1"
+  finish_reason: "length"
+  response_mask: [1]
+  spec_stats: { proposed_tokens: 1, accepted_tokens: 0, bypass_rounds: 0 }</code></pre>
         </div>
       </section>
 
       <section id="gain">
-        <h2>05 · Roofline 收益拐点：为什么接受率很高时反而变慢？</h2>
-        <p>单请求或低并发下，目标模型解码受限于 HBM 带宽（例如 800–3,350 GB/s），把 1 个 token 的验证扩成 <code>k+1 = 5</code> 个 token，计算耗时几乎不增加（<code>verify_cost ≈ 1.05 ~ 1.30</code>）。但一旦在线并发 batch <code>B</code> 放大到使 <code>B × (k + 1)</code> 越过芯片的 <strong>Roofline 脊点（Ridge Point，如 H100/H800 FP16 约 295 FLOPs/Byte，对应有效 token 数约 140–256）</strong>，目标模型从访存受限翻转进入<strong>算力受限（Compute Bound）</strong>——此时每多验证 1 个被拒绝的草稿 token 都在真金白银地消耗 Tensor Core 算力，<code>verify_cost</code> 会飙升至 <code>2.5 ~ 4.0</code>，总吞吐立刻反超为负收益！</p>
+        <h2>05 · 接受率不变，什么时候会变慢？</h2>
+        <p>低并发时，一次验证多个位置可能复用权重读取。高并发时，普通解码已经能把更多工作合在一次前向里。草稿占用的显存可能减少可并发请求，验证多余位置也会增加计算。把验证时间和排队时间分开测，不能只按卡型指定一个固定拐点。</p>
 
         <p>下面把一次普通目标解码归一化为 <code>1.0</code> 时间单位。设每轮提议上限为 <var>k</var>、每步条件接受率恒为 <var>a</var>，忽略 EOS 时每轮期望提交 <code>E[L] = 1 + a + a² + ··· + aᵏ</code>，净加速比为 <code>E[L] / (k · c_draft + c_verify)</code>。把 <code>verify_cost</code> 拉高即可直观模拟高并发算力受限时的收益翻转。</p>
 
         <div class="plate" id="gain-demo">
-          <p><strong>单请求与算力受限成本模型</strong> <small class="dim">解析算式推演 · 调大目标验证成本可模拟高 Batch Roofline 翻转</small></p>
+          <p><strong>只改变一个成本</strong> <small class="dim">不含排队、草稿初始化与缓存重建。</small></p>
           <div class="spec-metrics">
             <label for="depth">提议上限 k <output id="depth-value" for="depth">4</output><input type="range" id="depth" min="1" max="12" value="4"></label>
             <label for="probability">条件接受率 a <output id="probability-value" for="probability">75%</output><input type="range" id="probability" min="0" max="100" value="75"></label>
@@ -216,11 +246,12 @@ rollout_record:
           <p id="gain-result" aria-live="polite"></p>
         </div>
 
-        <p>真实线上压测必须在同卡型、同请求集、同采样配置下跑「关闭 vs 开启」对照，横跨低并发、饱和前与过载三个区间，并锁定或单独报告 Prefix Cache 命中率。注意：推测解码单轮一次吐出多个 token，因此<strong>相邻输出块间隔（Inter-Chunk Latency）</strong>与<strong>折算单 token 均时（TPOT）</strong>必须拆开统计，避免掩盖大块验证引入的微秒级抖动。<a href="https://docs.vllm.ai/en/stable/benchmarking/cli/">vLLM 在线基准工具</a> · <a href="https://docs.vllm.ai/en/latest/features/speculative_decoding/acceptance_metrics/">请求级接受率指标</a></p>
+        <p>默认 k = 4、a = 75%，期望提交约 3.051 个 token。草稿总成本为 0.72，验证成本达到约 2.33 就不再划算。把接受率拉满后，如果验证成本升到 5，提交 5 个 token 也要花 5.72 个单位。若各位置接受率不同，改用各段条件接受率的前缀乘积求和。</p>
+        <p>固定设备、请求集与采样配置，分别在低并发、接近饱和与过载时开关草稿。单独报告前缀缓存命中率。一轮可以返回多个 token，所以<strong>相邻输出块间隔（Inter-Chunk Latency）</strong>与<strong>折算单 token 均时（TPOT）</strong>必须拆开统计，核对用户在两段输出之间实际等了多久。<a href="https://docs.vllm.ai/en/stable/benchmarking/cli/">vLLM 在线基准工具</a> · <a href="https://docs.vllm.ai/en/latest/features/speculative_decoding/acceptance_metrics/">请求级接受率指标</a></p>
       </section>
 
       <section id="rollout">
-        <h2>06 · 上线前的三层验证矩阵与自动熔断阈值</h2>
+        <h2>06 · 放量时保留什么回退条件？</h2>
         <div class="table-scroll" tabindex="0" role="region" aria-label="推测解码上线验证矩阵">
           <table>
             <caption>推测解码全链路验收门禁与异常排障指南</caption>
@@ -228,7 +259,7 @@ rollout_record:
             <tbody>
               <tr><th scope="row">贪心解码正确性</th><td>固定输入集，逐 token 比对普通解码与推测解码输出；强制覆盖首 token 拒绝、全接受 bonus token、EOS 恰好命中、长度截断、中途取消与 JSON 语法约束。</td><td>对比首次不一致位置的 logits、RoPE 位置、tree mask 与 KV block table 映射；对 top-1 / top-2 极近的并列位置保留 BF16 舍入诊断。</td></tr>
               <tr><th scope="row">随机采样与 RL 概率</th><td>小词表构造精确解析分布验证拒绝公式与残差分布；大模型按大样本检验 KL 散度与关键 token 频次；对在线 RL 跑零滞后 <code>logp_train − behavior_logp</code> 对账。</td><td>核查 <code>temperature / top_k / top_p</code> 顺序与重归一化是否双端一致，确认写入轨迹的是目标分布而非草稿分布。</td></tr>
-              <tr><th scope="row">服务与训练端收益</th><td>按 QPS 梯度、输入/输出长度分桶扫描 TTFT、TPOT、满足 SLO 的最大吞吐（Goodput）与 KV 显存；对 RL 同步观测单位时间进入梯度更新的有效轨迹数。</td><td>配置<strong>动态熔断器</strong>：当活跃批大小超过 Roofline 拐点（如 <code>running_batch > B_max</code>）或滑动窗口平均接受长度 <code>E[L] < 1.35</code> 时，自动按请求旁路草稿模块。</td></tr>
+              <tr><th scope="row">服务与训练端收益</th><td>按并发、输入和输出长度分桶，比较首包延迟、输出块间隔、满足时限的吞吐与缓存峰值。在线 RL 另计单位时间真正用于更新的轨迹。</td><td>若连续多个窗口每个有效 token 成本都高于普通解码，先按负载旁路草稿。设置不同的开启与关闭阈值，避免频繁切换。</td></tr>
             </tbody>
           </table>
         </div>
@@ -237,10 +268,31 @@ rollout_record:
 
     <nav class="next-chapters" aria-label="继续阅读">
       <a href="index.html">← 平台工程案例总览</a>
+      <a href="https://yunhe12x.github.io/post-training-101/?lang=zh#loop">后训练系统专题 ↗</a>
       <a href="../index.html#note/rollout">排障手记 · 策略版本滞后</a>
       <a href="precision.html">02 · 算子精度专题</a>
     </nav>
   </main>
-  <footer><div class="deep-wrap"><span>04 / Generation Runtime & Speculative Decoding</span><a href="../index.html">返回千卡训练手记</a></div></footer>
+  <footer><div class="deep-wrap"><span>04 / Generation Runtime & Speculative Decoding</span><a href="../index.html">返回分布式训练框架</a></div></footer>
+  <script>
+    const draftMass = document.getElementById('draft-mass')
+    function updateResidual() {
+      const q = draftMass.valueAsNumber / 100
+      const p = 0.2
+      const accepted = Math.min(p, q)
+      const rejected = Math.abs(q - p)
+      const missing = Math.max(0, p - q)
+      const pct = value => Math.round(value * 100) + '%'
+      document.getElementById('draft-mass-value').value = pct(q)
+      document.getElementById('mass-outcome').textContent =
+        '从目标重抽会得到 ' + pct(accepted + rejected * p) +
+        ' 的 A。残差校正后为 ' + pct(accepted + missing) + '。'
+      document.getElementById('mass-proof').textContent =
+        '已接受的 A 占 ' + pct(accepted) + '，被拒绝总量为 ' +
+        pct(rejected) + '，补给 A 的概率质量为 ' + pct(missing) + '。'
+    }
+    draftMass.addEventListener('input', updateResidual)
+    updateResidual()
+  </script>
 </body>
 </html>

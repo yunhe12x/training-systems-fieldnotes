@@ -1,0 +1,155 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#060a0f">
+  <title>GPU 作业已经调度，首步还在等谁？ · 节点运行时与训练网络 — 周涵韬</title>
+  <meta name="description" content="沿两份双机训练作业的首步时间线，拆解 containerd、Kata、Pod 主网、SR-IOV 与 RDMA 的选型。切换网络路径，核对证据和 NUMA 拓扑。">
+  <link rel="icon" href="../assets/logo.svg">
+  <link rel="stylesheet" href="../assets/deep-dive.css">
+  <link rel="stylesheet" href="node-runtime.css">
+  <script src="node-runtime.js" defer></script>
+</head>
+<body id="top">
+  <header class="deep-bar"><div>
+    <a href="cluster.html#runtime" class="deep-brand"><img src="../assets/logo.svg" width="28" height="28" alt="">千卡平台</a>
+    <nav aria-label="节点运行时章节">
+      <a href="#runtime">启动</a><a href="#isolation">隔离</a><a href="#network">网络</a><a href="#review">复盘</a>
+    </nav>
+  </div></header>
+  <main class="deep-wrap node">
+    <div class="opening">
+      <div>
+        <a href="https://yunhe12x.github.io/haokun12x.github.io/#training" class="home">← 周涵韬　/　AI Systems</a>
+        <p class="eyebrow">GPU CLUSTER　/　节点运行时</p>
+        <h1>作业已经调度，<br>首步还在等谁？</h1>
+        <p class="intro">我在研究集群里排查训练性能时，会把等待拆到每个进程。以多模态预训练为例，两台机器各有 4 张 GPU，每卡一个进程。哪台机器最晚就绪？梯度同步又走了哪条路？</p>
+      </div>
+      <figure class="timeline">
+        <figcaption><strong>同样的 19 秒</strong><span>构造样本 · 单位秒</span></figcaption>
+        <div class="key"><span>进程到齐</span><span>进程组初始化</span><span>首步执行</span></div>
+        <a href="#runtime">
+          <span>作业 A　最后一个进程晚到 ↓</span>
+          <div class="segments"><b style="flex:14">14</b><b style="flex:2">2</b><b style="flex:3">3</b></div>
+        </a>
+        <a href="#network">
+          <span>作业 B　进程早已到齐，首步却很长 ↓</span>
+          <div class="segments"><b style="flex:7">7</b><b style="flex:2">2</b><b style="flex:10">10</b></div>
+        </a>
+        <p>从最后一个 Pod 绑定节点起算。示例让所有进程到齐后统一初始化，三段互不重叠。实际复盘需保留各 rank 时间戳。</p>
+      </figure>
+    </div>
+    <p class="scope">按工程实践重构。两份作业的时长、设备分配和日志线索均为教学示例。</p>
+
+    <section id="runtime">
+      <span class="eyebrow">01　/　Job A　·　容器启动</span>
+      <h2>14 秒才到齐，先查哪台机器？</h2>
+      <p>在<a href="#top">作业 A 的示例时间线</a>里，节点 0 的进程在第 6 秒就绪，节点 1 到第 14 秒才齐。先看节点 1。按 Pod UID 和启动次数关联 kubelet、containerd 与训练入口的时间戳，避免把节点 0 等待同伴的 8 秒记成网络耗时。</p>
+      <div class="stages">
+        <div>
+          <small>01　/　kubelet → containerd</small>
+          <h3>创建 Pod 沙箱</h3>
+          <p>kubelet 通过 <a href="https://kubernetes.io/docs/concepts/containers/cri/">CRI</a> 调用 <a href="https://github.com/kubernetes/kubernetes/blob/master/staging/src/k8s.io/cri-api/pkg/apis/runtime/v1/api.proto"><code>RunPodSandbox</code></a>。普通 Pod 的网络接入可能已计入这次调用。假如调用耗时 9 秒，内部 CNI 操作占 1 秒，两者相加就重复计时了。</p>
+        </div>
+        <div>
+          <small>02　/　containerd → shim</small>
+          <h3>启动训练容器</h3>
+          <p>镜像就绪后，对照 CRI 的 <code>CreateContainer</code>、<code>StartContainer</code> 与训练脚本首条日志。containerd 经 <a href="https://github.com/containerd/containerd/blob/main/docs/runtime-v2.md">Runtime v2 shim</a> 管理任务生命周期。若容器早已运行，继续查 Python 导入和权重加载。</p>
+        </div>
+      </div>
+      <a class="more" href="cluster-sources.html#kubelet">沿 kubelet 的调用点读源码 →</a>
+    </section>
+
+    <section id="isolation">
+      <span class="eyebrow">02　/　RuntimeClass　·　隔离选型</span>
+      <h2>哪些作业需要独立的客体内核？</h2>
+      <p>同一批作业里，训练镜像和外部研究代码可能要求不同的隔离边界。Pod 通过 <a href="https://kubernetes.io/docs/concepts/containers/runtime-class/">RuntimeClass</a> 选择节点已配置的 handler。选型时，先确认设备能交给谁，再比较启动与稳态成本。</p>
+      <dl class="pair">
+        <div>
+          <dt>共享宿主内核 <small>runc</small></dt>
+          <dd>对受控镜像，用进程容器作为基线。shim 调用 runc，通过 namespace 划分进程视图，cgroup 约束资源。分别记录镜像冷拉取、缓存命中和首个训练进程就绪时间。</dd>
+        </div>
+        <div>
+          <dt>独立客体内核 <small>Kata</small></dt>
+          <dd>需要虚拟机边界时，评估 <a href="https://github.com/kata-containers/kata-containers/blob/main/docs/design/architecture/README.md">Kata shim 与客体 agent</a>。Linux 上，虚拟机监控器通过 <a href="https://github.com/kata-containers/kata-containers/blob/main/docs/design/virtualization.md">KVM</a> 运行客体。轻量虚拟机（MicroVM）的设备模型因实现而异。额外记录客体启动、agent 就绪和常驻内存增量。</dd>
+        </div>
+      </dl>
+      <p class="callout"><strong>GPU 作业的准入条件</strong>　针对选定的虚拟机监控器、客体内核和驱动组合，分别确认 <a href="https://docs.nvidia.com/datacenter/cloud-native/gpu-operator/latest/gpu-operator-kata.html">GPU 直通</a>、训练网卡和显存直接传输能力。任何一项尚未验证，都应在资源池能力表中单列。</p>
+    </section>
+
+    <section id="network">
+      <span class="eyebrow">03　/　Job B　·　网络路径</span>
+      <h2>分到了 VF，梯度就一定走 RDMA 吗？</h2>
+      <p>在<a href="#top">作业 B 的示例时间线</a>里，所有进程在第 7 秒已经到齐，首步却用了 10 秒。假设资源记录显示已分配网卡虚拟功能（VF），NCCL 的跨机数据通道仍选择了 Socket。我会把用于进程会合的 Pod 主网和实际传输梯度的通道分别画出来。</p>
+      <div class="lab" id="paths">
+        <div class="lab-title"><strong>同一对节点，切换两条通信路径</strong><small>逻辑示意 · 无在线采集</small></div>
+        <div class="controls" hidden>
+          <div role="group" aria-label="Pod 主网">
+            <span>Pod 主网</span>
+            <button type="button" data-route="overlay" aria-pressed="true">Overlay</button>
+            <button type="button" data-route="native" aria-pressed="false">Underlay 直路由</button>
+          </div>
+          <div role="group" aria-label="跨机梯度传输">
+            <span>梯度传输</span>
+            <button type="button" data-transport="socket" aria-pressed="true">Socket</button>
+            <button type="button" data-transport="host" aria-pressed="false">RDMA · 主机中转</button>
+            <button type="button" data-transport="gdr" aria-pressed="false">GPUDirect RDMA</button>
+          </div>
+        </div>
+        <noscript>下面展示使用 Overlay 主网和 Socket 的作业 B。打开 JavaScript 可以对照另外五种组合。</noscript>
+        <div class="diagram">
+          <div class="lane">
+            <h3>进程会合 <small>TCP</small></h3>
+            <ol id="control-path"><li>Pod 0</li><li>主网接口</li><li>VXLAN 隧道</li><li>Pod 1</li></ol>
+          </div>
+          <div class="lane">
+            <h3>梯度桶 <small id="channel">Socket</small></h3>
+            <ol id="tensor-path"><li>rank 0 显存</li><li>主机内存</li><li>主网 · VXLAN</li><li>主机内存</li><li>rank 4 显存</li></ol>
+          </div>
+        </div>
+        <div aria-live="polite" aria-atomic="true" class="reading">
+          <strong id="relationship">两类流量共用 VXLAN 隧道</strong>
+          <p id="evidence">核对 NCCL 数据通道的 Socket 接口与 Pod 主网是否一致。已分配的 VF 在此例中没有承载梯度。</p>
+        </div>
+        <p class="caption">假设 Socket 绑定主网，两个 RDMA 方案均使用独立的 RDMA VF。图中省略对称的接口和交换设备，只画一个方向。实际选路以通道记录为准。</p>
+      </div>
+      <dl class="layers">
+        <div>
+          <dt>主网如何接入</dt>
+          <dd>运行时通过 <a href="https://www.cni.dev/docs/spec/">CNI</a> 请求插件配置接口。跨节点可选择 <a href="https://docs.cilium.io/en/stable/network/concepts/routing/">Overlay 封装或原生路由</a>。前者要给隧道头留 MTU 空间，后者要求底层网络能路由 Pod 地址。Underlay 是两者都依赖的底层网络。</dd>
+        </div>
+        <div>
+          <dt>主网能看到什么</dt>
+          <dd>以 <a href="https://docs.cilium.io/en/stable/overview/intro/">Cilium 的 eBPF 数据面</a> 为例，关联 Pod 主网的流量与会合耗时。若梯度交给独立的 RDMA 网卡，主网统计可能很低，需另看对应端口计数器的增量。</dd>
+        </div>
+        <div>
+          <dt>训练网如何接入</dt>
+          <dd>在这个 SR-IOV 方案里，节点预建 VF，<a href="https://github.com/k8snetworkplumbingwg/sriov-network-device-plugin">设备插件</a>上报资源并配合 kubelet 分配，<a href="https://github.com/k8snetworkplumbingwg/sriov-cni">SR-IOV CNI</a> 配置选中的 VF。再核对 RDMA 资源、NCCL 选路和 <a href="https://docs.nvidia.com/cuda/gpudirect-rdma/index.html">GPU 显存直达能力</a>。RDMA 也可用物理网卡。</dd>
+        </div>
+      </dl>
+    </section>
+
+    <section id="review">
+      <span class="eyebrow">04　/　NUMA　·　性能复盘</span>
+      <h2>怎么验证换路径真的缩短了训练步？</h2>
+      <p>假设 rank 4 用节点 1 的第一张 GPU，CPU 线程在 NUMA 0，网卡却挂在 NUMA 1。我会先核对 <a href="https://kubernetes.io/docs/tasks/administer-cluster/topology-manager/">Topology Manager</a> 收到的资源拓扑提示，再把实际分配的 CPU、GPU 和网卡映射到 PCIe 树。同一 NUMA 域仍可能跨不同的 PCIe 根端口。</p>
+      <p class="callout"><strong>作业 B 的反例</strong>　如果 10 秒中前 7 秒花在等首批视频解码，直接把首步慢归因于 Socket 就会误判。先回放预解码的同一批样本，再只换通信路径，观察哪一段缩短。</p>
+      <ol class="checks">
+        <li><strong>确认走了哪条路</strong><span>用 <a href="https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/env.html#nccl-debug-subsys">NCCL 的 INIT、GRAPH、NET 记录</a>匹配 rank、通道、网卡与 GDR 状态。共享端口计数只作旁证。</span></li>
+        <li><strong>每次只改一个条件</strong><span>固定节点、GPU、样本、桶大小和并行组。先固定传输方式比较本地与跨域放置，再固定放置比较传输方式。不可用的组合单列。</span></li>
+        <li><strong>回到完整训练步</strong><span>分开报启动、首步和预热后的 step p50 / p99。对照最慢 rank 的数据等待、计算和未被覆盖的通信，检查有效 token/s 与数值一致性。</span></li>
+      </ol>
+      <div class="next">
+      <a href="ebpf.html">eBPF · 追踪一次跨 CPU 等待 →</a>
+      <a href="cluster.html#observability">回到集群可观测性 →</a>
+        <a href="fabric.html#transport">继续看跨域 RDMA 交付 →</a>
+      </div>
+    </section>
+  </main>
+  <footer><div class="deep-wrap">
+    <a href="cluster.html#runtime">← 千卡平台</a>
+    <a href="#top">回到首步时间线 ↑</a>
+  </div></footer>
+</body>
+</html>

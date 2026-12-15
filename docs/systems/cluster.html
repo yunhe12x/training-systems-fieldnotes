@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>GPU 集群与研究平台 · 从作业提交到第一个训练步 — 周涵韬</title>
+  <meta name="description" content="以具身训练作业为例，拆解 Kubernetes 作业抽象、Gang Scheduling、拓扑感知、容器运行时、观测和恢复。附 Rust 放置实验与源码。">
+  <link rel="icon" href="../assets/logo.svg">
+  <link rel="stylesheet" href="../assets/deep-dive.css">
+  <link rel="stylesheet" href="cluster.css">
+  <script defer src="placement-data.js"></script>
+  <script defer src="cluster.js"></script>
+</head>
+<body id="top">
+  <header class="deep-bar"><div>
+    <a class="deep-brand" href="../index.html#case-study"><img alt="" src="../assets/logo.svg" width="28" height="28">训练与集群平台</a>
+    <nav aria-label="案例目录"><a href="#jobs">作业接口</a><a href="#scheduling">调度</a><a href="#runtime">运行时</a><a href="#observability">排障</a><a href="cluster-sources.html">K8s 源码 ↗</a></nav>
+  </div></header>
+  <main class="deep-wrap platform">
+    <section class="deep-hero">
+      <div>
+        <a class="owner" href="https://yunhe12x.github.io/haokun12x.github.io/#training">← 周涵韬　/　AI Systems</a>
+        <p class="eyebrow">GPU CLUSTER　/　研究计算平台</p>
+        <h1>空着 8 张卡，<br>为什么还在排队？</h1>
+        <p class="deep-lead">一位研究员提交了双机训练作业。看板显示八张卡空闲，队列也还有配额。问题藏在这八张卡分别落在哪些机器上。</p>
+        <div class="cta"><a href="#scheduling">试着安排这次训练 ↓</a><a href="#observability">复盘一次首批数据阻塞 ↓</a></div>
+      </div>
+      <figure class="slots">
+        <figcaption><span>A 区　/　空闲设备</span><small>示意快照</small></figcaption>
+        <div class="rack-map" aria-hidden="true">
+          <div class="bus">RDMA</div>
+          <div class="server"><b>A01</b><i></i><i></i><i></i><i></i><strong>4 / 4</strong></div>
+          <div class="server"><b>A02</b><i></i><i></i><i class="used"></i><i class="used"></i><strong>2 / 4</strong></div>
+          <div class="server"><b>A03</b><i></i><i></i><i class="used"></i><i class="used"></i><strong>2 / 4</strong></div>
+        </div>
+        <p>空闲分布 <b>4 + 2 + 2</b>　作业要求 <b>4 + 4</b></p>
+        <div class="hint">每个训练 Pod 需要同机四张卡。只有 A01 符合条件。</div>
+      </figure>
+    </section>
+    <aside class="scope" aria-label="项目与示例范围">
+      <h2>我做过的部分</h2>
+      <div>
+        <p>我负责搭建预训练与中训练框架，参与千卡异构平台的设备接入、跨设备张量通信、算子精度适配和 PB 级数据供给。在具身项目中，我还做过多机训练接入、训练轮次管理与问题定位。</p>
+        <p>下文结合我的 Kubernetes、容器网络与调度实践，复盘一条作业从提交到首步的路径。启动检查和数据加载问题来自项目记录。双机八卡拓扑、SDK 接口和 Rust 调度策略用于演示设计取舍。</p>
+        <a href="index.html#results-heading">另读千卡平台团队结果 ↗</a>
+      </div>
+    </aside>
+    <section id="jobs">
+      <span class="eyebrow">01　/　Job lifecycle</span>
+      <h2>研究员提交一次实验，平台要记住什么？</h2>
+      <p class="lede">在具身动作模型的继续训练中，我需要让每个节点读到同一版示范，使用一致的模型配置，同时保留各自的启动日志。任何一步只在部分节点成功，其他进程都可能一直等在集合通信里。</p>
+      <div class="work-pair">
+        <div>
+          <span class="tag">实际接入 · 多机训练</span>
+          <h3>在训练进程启动前做三次核对</h3>
+          <ol class="steps">
+            <li><b>谁参加这次训练</b>读取托管 Volcano 作业提供的节点清单与任务序号，校验节点编号、总进程数和主节点地址，全组共用同一实验标识。</li>
+            <li><b>数据和网络是否就绪</b>在各节点核对训练清单中的共享数据目录，再检查 NCCL 选用的网卡和 RDMA 配置。先报出缺失项和节点，避免把启动失败归到训练脚本。</li>
+            <li><b>出问题能否还原</b>保存配置与代码快照，按节点分开记录日志，最后交给 Accelerate 拉起训练进程。故障重试时区分同一实验的不同尝试。</li>
+          </ol>
+        </div>
+        <div class="codebox">
+          <span class="tag">参考设计 · Python SDK 伪代码</span>
+          <pre><code>run = client.submit(
+    key="insert-v3-seed7",
+    queue="robotics",
+    image=release.digest,
+    dataset=demo.snapshot,
+    workers=2, gpus_per_worker=4,
+    cpu_per_worker=16,
+    placement="single-fabric",
+    resume_from=committed_checkpoint,
+)
+client.explain(run.id)
+client.watch(run.id, attempt=1)</code></pre>
+          <p>用租户和提交键去重。同一键再次提交时，配置摘要相同就返回原作业，摘要不同则报告冲突。每次重试保留 run ID 并递增 attempt，过期心跳不能覆盖新状态。</p>
+          <a href="cluster-sources.html#api">从 API Server 读到 Job 控制器 ↗</a>
+        </div>
+      </div>
+      <div class="lifecycle" aria-label="作业阶段与依据">
+        <div><b>已提交</b>配置已固化</div><div><b>排队中</b>等待配额</div><div><b>等节点</b>整组找位置</div><div><b>启动中</b>拉起训练进程</div><div><b>运行中</b>首步已完成</div><div><b>已完成</b>产物已提交</div>
+      </div>
+      <p>这是面向使用者的状态，平台需要从多个对象归纳出进度。我的机器人训练服务还把启动、停止、心跳、按轮次查看报告和策略版本回滚分开处理。停止一次训练时，要先阻止继续派发，再确认执行进程退出和资源回收。断线后从最近已提交的检查点和数据游标恢复。</p>
+      <h3>同一个提交接口，可以有不同的执行方式</h3>
+      <p>我在研究计算中用过 Kubeflow、Ray 和 KubeRay。选后端时，我会先看能否只重跑失败的分片，同时保留其他分片的成果。</p>
+      <div class="engines">
+        <article><h3>固定规模的训练</h3><p>把镜像、启动方式和设备约束放进训练运行时模板。研究员选择数据、入口和规模。通过 <a href="https://www.kubeflow.org/docs/components/trainer/overview/">Kubeflow Trainer 的 TrainJob 与 Runtime</a> 理解这层分工。固定八个 rank 的训练中途少一台机器，先按整组恢复处理。</p></article>
+        <article><h3>可分拆的 CPU 批任务</h3><p>视频预处理、参数扫描或回测可以按分片派发，输出按分片 ID 幂等提交。<a href="https://docs.ray.io/en/latest/kuberay/getting-started/rayjob-quick-start.html">KubeRay 的 RayJob</a> 负责提交到 Ray 集群。<a href="https://docs.ray.io/en/latest/kuberay/user-guides/configuring-autoscaling.html">Ray 按逻辑资源需求扩缩</a>，新增 worker Pod 仍要获得底层节点资源。</p></article>
+      </div>
+      <details><summary>CPU 批任务推演 · 128 个数据分片，可以开多少并发？</summary>
+        <p>假设租户扣除控制进程开销后，剩余 64 个逻辑 CPU 和 192 GiB 内存。一个视频预处理任务申请 4 个 CPU、16 GiB 内存。CPU 允许 16 个并发，内存只允许 12 个。即使有足够的节点，理想情况下也要分 11 轮处理完 128 份数据。</p>
+        <p>如果每台机器只剩 8 GiB，集群总量够也放不进任何一个任务。先检查单节点余量和真实常驻内存，再决定换节点池还是减小分片。每次尝试写独立临时产物，用分片 ID 和输入版本提交最终清单。只重试未提交的分片，缩容时先停止领取新任务。</p>
+      </details>
+      <p class="aside-text">如果一批 Ray actor 必须同时拿到资源，可以用 <a href="https://docs.ray.io/en/latest/core/scheduling/placement-group.html">Placement Group</a> 预约一组资源包。这层预约发生在 Ray 集群内。排查排队问题时，还要单独看 Kubernetes 是否把 worker Pod 放到了节点上。</p>
+    </section>
+    <section id="scheduling">
+      <span class="eyebrow">02　/　GPU scheduling</span>
+      <h2>配额够了，整组能放下吗？</h2>
+      <p class="lede">这个例子有两个训练 Pod，每个申请 16 个逻辑 CPU 和同节点的 4 张 GPU。一个 Pod 启动四个进程。两个 Pod 必须分布在同一机房、同一个 RDMA 域内的不同节点上。训练组凑不齐时，先让这批卡留给其他工作。</p>
+      <div class="plate simulator" id="placement">
+        <div class="sim-title"><h3>两机八卡 · 放置实验</h3><span class="tag">Rust 输出回放</span></div>
+        <div class="work-pair">
+          <div class="sim-settings">
+            <div class="deep-controls" role="group" aria-label="租户剩余配额"><b>租户可用配额</b><button type="button" data-quota="4" aria-pressed="false">4 GPU</button><button type="button" data-quota="8" aria-pressed="true">8 GPU</button></div>
+            <div class="deep-controls" role="group" aria-label="调度策略"><b>本地资源不足时</b><button type="button" data-policy="Wait" aria-pressed="true">等待</button><button type="button" data-policy="Reclaim" aria-pressed="false">抢占低优先级批次</button><button type="button" data-policy="Remote" aria-pressed="false">尝试另一机房</button></div>
+            <label class="confirm" id="condition" hidden><input type="checkbox" id="confirmed"><span id="condition-label"></span></label>
+            <div class="verdict" role="status">
+              <strong id="decision">资源碎片 · 继续排队</strong>
+              <p id="reason">A01 可用四张卡。A02 和 A03 分别只剩两张，无法为同一个 Pod 提供四张同机 GPU。</p>
+            </div>
+          </div>
+          <div>
+            <div class="inventory-caption"><b id="site">A 区 · RDMA 域 1</b><span id="free">8 张空闲</span></div>
+            <div id="inventory"></div>
+            <div class="key"><span>空闲</span><span>占用中</span><span>本次选中</span></div>
+            <p class="hint" id="assignment">等待整组资源可用，尚未分配任何 GPU。</p>
+          </div>
+        </div>
+        <div class="proof-links"><a href="placement.rs">查看 Rust 选择逻辑与六项测试 ↗</a><a href="placement.rs" download>下载 .rs ↓</a><a href="placement-data.js">十种输入的结果 ↗</a></div>
+        <noscript>网页交互需要 JavaScript。A 区等待 A02 释放后可选 A01 和 A02。数据副本就绪后也可以把整组放到 B02 和 B03。</noscript>
+      </div>
+      <p class="aside-text">这是对固定资源快照的离线决策。模型先检查租户配额，筛掉 CPU 或同机 GPU 不足的节点，再枚举同域节点对，优先选择 GPU 与网卡亲和的组合。CPU 和显存条件在本例中分别按可用核数和预先筛好的卡型处理。选中两台节点后还要实际绑定和启动。</p>
+      <div class="trade">
+        <article><span>01　/　ADMISSION</span><h3>让谁先用</h3><p>按租户、资源类型记录已用和可借配额。优先级决定谁能参与抢占。低优先级作业若无法恢复，先估算丢失的训练时间。只在释放后能放下整组时才请求让出，收到检查点提交与资源释放确认后重新计算。</p><a href="https://kueue.sigs.k8s.io/docs/concepts/preemption/">Kueue 配额与抢占 ↗</a></article>
+        <article><span>02　/　GANG</span><h3>能否一起开始</h3><p>本例负责训练的最小成员数是 2 个 Pod，进程总数是 8。Gang Scheduling 处理成组资源条件。控制器仍需跟踪每个 Pod 的启动、成员会合与超时。部分提交失败时，释放未绑定的预留，单独处理已绑定成员。</p><a href="https://volcano.sh/docs/scheduler/plugins/gang/">Volcano Gang 插件 ↗</a></article>
+        <article><span>03　/　MULTI-CLUSTER</span><h3>去哪个机房</h3><p>本地等待时间要和远端准备数据、排队、恢复的总时间比。确认数据与检查点版本可用后，整组投放到一个集群。用唯一执行权防止两个机房同时写结果。远端不可用时先确认原尝试状态再重派。</p><a href="https://kueue.sigs.k8s.io/docs/concepts/multikueue/">MultiKueue 多集群派发 ↗</a></article>
+      </div>
+      <h3>把训练的通信组翻译成放置条件</h3>
+      <p>假设 TP = 4、DP = 2。每个张量并行组放在同一个 NVLink / NVSwitch 高速互联域内，两组之间的数据并行归约走跨机网络。若变成 TP = 8，原来的两机位置即使仍有八张卡，也会让部分张量并行通信跨机。需要重新压测每步暴露的通信时间。</p>
+      <p>机架级约束可以参考 <a href="https://kueue.sigs.k8s.io/docs/concepts/topology_aware_scheduling/">Kueue 的拓扑域</a>。更细的 GPU、网卡、PCIe 和 NUMA 关系需要设备拓扑信息及节点侧验证。自定义调度插件可用 Filter 排除不合格节点，用 Score 给偏好排序，Reserve 与 Permit 协调临时预留和等待。失败时 Unreserve 需要能重复执行。</p>
+      <div class="proof-links"><a href="cluster-sources.html#scheduler">读调度插件和回滚源码 ↗</a><a href="../index.html#architecture">回到千卡通信组实验 ↗</a><a href="fabric.html">跨后端归约与 RDMA ↗</a></div>
+    </section>
+    <section id="runtime">
+      <span class="eyebrow">03　/　Node runtime</span>
+      <h2>节点已经选好，训练为什么还没开始？</h2>
+      <p class="lede">排查启动慢时，我会记录调度器写入节点名、容器进程开始运行、第一个有效训练步完成这三个时刻。容器还没启动，就检查沙箱与设备准备。进程已经运行，再看各个 rank 何时会合、首批数据何时就绪。</p>
+      <div class="trade links">
+        <a href="node-runtime.html#runtime"><span>CRI　/　CONTAINERD ↗</span><h3>容器等在哪里？</h3><p>沿 kubelet、CRI、containerd 到 shim，拆开镜像准备、沙箱创建与进程启动。</p></a>
+        <a href="node-runtime.html#network"><span>CNI　/　RDMA ↗</span><h3>训练走哪条网络？</h3><p>区分 CNI 插件配置、Overlay 与 Underlay 转发、eBPF 数据路径和 SR-IOV 设备分配，再核对 NCCL 实际选择。</p></a>
+        <a href="node-runtime.html#isolation"><span>KATA　/　KVM ↗</span><h3>隔离的代价在哪里？</h3><p>比较共享内核的容器和基于 KVM 的轻量虚拟机，核对 Kata、MicroVM 方案的启动与设备可用性。</p></a>
+      </div>
+      <p>我也在批量代码评测中用过 Podman 创建独立工作区，限制 CPU、内存和进程数，按可用并发度放行任务，并记录创建、执行、取消和回收事件。迁移到训练集群时，GPU 设备、共享存储与高速网络都需要额外验证。</p>
+      <div class="proof-links"><a href="cluster-sources.html#kubelet">kubelet 与 Topology Manager 源码 ↗</a><a href="https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/troubleshooting/gpu_troubleshooting.html">NCCL 设备路径核查 ↗</a></div>
+    </section>
+    <section id="observability">
+      <span class="eyebrow">04　/　Observability</span>
+      <h2>GPU 使用率只有 3%，该先改哪段代码？</h2>
+      <p class="lede">一次具身训练调整了数据加载依赖，同一套代码在本地磁盘上能跑，换到共享文件系统后，训练长时间拿不到第一个 batch。我先把时间线切在模型第一次前向之前。</p>
+      <div class="plate incident">
+        <div class="sim-title"><h3>从首批数据回查 worker 启动</h3><span class="tag">项目记录 · 单次环境</span></div>
+        <ol class="timeline">
+          <li><strong>超过 20 分钟</strong><b>8 个 worker</b><p>并发启动后迟迟没有第一批数据。此时还没开始稳定训练，不适合用稳态吞吐解释。</p></li>
+          <li><strong>2.47 s</strong><b>减少到 2 个 worker</b><p>作业可以运行，但记录中的每步数据等待时间仍长，GPU 使用率约为 3%。</p></li>
+          <li><strong>约 40 s</strong><b>单独测量导入</b><p>在这台机器上，仅导入训练依赖就要约 40 秒。spawn 让多个进程分别初始化，集中访问共享盘上的大量小文件。</p></li>
+          <li><strong>0.004 s</strong><b>复核启动方式</b><p>在这套环境中恢复此前的数据加载进程启动方式后，记录中的每步数据等待时间回落。再检查训练样本、步时与数值。</p></li>
+        </ol>
+        <p>首批等待、导入耗时、每步数据等待是三个不同的量。这里没有把 worker 数和进程启动方式做成严格的单变量对照，不能把两次等待时间之比当成端到端加速比。</p>
+        <details><summary>为什么不能把 fork 当作通用修复？</summary><p>这次排查比较了 spawn 与 fork。若父进程已初始化加速器或存在后台线程，fork 可能引入运行时错误或死锁。通用做法是先把依赖放到节点本地，区分冷缓存和热缓存，再在固定 worker 数下比较兼容的启动方式。需要在子进程使用 CUDA 时应遵守 PyTorch 的多进程要求。</p><a href="https://docs.pytorch.org/docs/2.15/notes/multiprocessing.html">PyTorch 多进程注意事项 ↗</a></details>
+      </div>
+      <div class="callout">
+        <strong>再往下查一层 · worker 是睡着了，还是醒了没轮到 CPU？</strong>
+        <p>共享存储上的一次慢调用，可能同时包含上核执行、阻塞和可运行等待。用 eBPF 复测时，需要把同一线程跨 CPU 的事件配成一段完整时间线。丢失唤醒记录后，哪些区间还能归因？</p>
+        <div class="proof-links"><a href="ebpf.html">从挂点和线程身份开始 ↗</a><a href="ebpf.html#trace">重放 8.4 ms 示例 ↗</a><a href="debugging.html">全部排障案例 ↗</a></div>
+      </div>
+      <h3>怎样把硬件指标和研究员看到的作业对起来？</h3>
+      <p>我在机器人学习服务里用心跳、策略版本、回合记录和时间戳检查串联采样与训练。把同一思路延伸到集群，一个关键设计是保留随时间变化的对应关系。同一张卡上午和下午可能服务不同的尝试，同一个 rank 在恢复后也可能落到另一台机器。</p>
+      <div class="signals">
+        <div><b>事件</b><p><code>run → attempt → Pod UID</code><br>串联提交、排队、准入、绑定、重试和检查点提交。把最近一次状态变化和可行动的原因返回给 SDK。</p></div>
+        <div><b>指标</b><p><code>node → GPU UUID / NIC</code><br>按分配时间窗关联 GPU 活跃度、网卡吞吐与存储延迟。集群、队列、机型可聚合，逐步 ID 留给日志和追踪。</p></div>
+        <div><b>分布式追踪</b><p><code>attempt → rank → step</code><br>把数据就绪、前反向和集合通信排到同一时间线上。对比最后到达的 rank 和最早开始等待的 rank，并核对时钟误差。</p></div>
+        <div><b>性能剖析</b><p><code>step → stream → kernel</code><br>截取受影响节点的短窗口，结合 CPU 栈、CUDA 流与内核记录。用同一输入复测，确认改动能缩短实际步时。</p></div>
+      </div>
+      <p class="aside-text">这是跨层观测的参考模型。硬件采集、追踪与指标设计可分别参考 <a href="https://github.com/NVIDIA/dcgm-exporter">DCGM Exporter</a>、<a href="https://opentelemetry.io/docs/concepts/signals/">OpenTelemetry</a> 与 <a href="https://prometheus.io/docs/practices/naming/">Prometheus 标签基数建议</a>。</p>
+      <h3>下一笔预算应该买 GPU 吗？</h3>
+      <p>对每类作业分别统计提交到首步的 P50 / P95。再把等待拆成配额、拓扑碎片、容器准备与数据就绪。若经常空着八张卡却只有一台整机可用，先回放实际到达序列，比较整机保留与小作业回填。若卡已经分配却卡在导入依赖，优先验证本地缓存和镜像预热。</p>
+      <p class="aside-text">容量评估同时看成功作业数、有效训练时间、失败重试消耗的 GPU 小时和低优先级作业的最长等待。把首次成功启动的收益与被抢占作业的恢复成本放在同一张表里。</p>
+      <div class="proof-links"><a href="../index.html#note/straggler">谁先在集合通信里等？ ↗</a><a href="data.html">PB 级数据供给 ↗</a><a href="https://yunhe12x.github.io/haokun12x.github.io/systems/inference/#kernel">Wavefill 内核剖析 ↗</a><a href="https://yunhe12x.github.io/post-training-101/?lang=zh#episode">策略版本与采样回放 ↗</a></div>
+    </section>
+    <footer><a href="https://yunhe12x.github.io/haokun12x.github.io/#training">← 周涵韬的代表工程</a><a href="training-101.html">下一步 · 核对训练目标 →</a><a href="#top">回到开头 ↑</a></footer>
+  </main>
+</body>
+</html>

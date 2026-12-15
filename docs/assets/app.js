@@ -2,93 +2,88 @@ const $ = (selector) => document.querySelector(selector)
 const stages = {
   pre: {
     name: '预训练',
-    title: '把一个训练步跑稳，再放大到千卡',
+    title: '一批数据怎样变成一次可恢复的更新？',
     intro:
-      '从单步更新的原子边界画整套系统：输入侧保证任意中断后样本序列确定性重放，计算侧用 CUDA Event 与 Flight Recorder 解释每一微秒的等待来源，状态侧以两阶段原子提交守住千卡长跑的恢复基线。',
+      '以图文预训练为例。先固定一批样本和一次优化器更新，再看每个副本何时拿到数据、梯度如何归约，以及中断后从哪里继续。下面是一条参考路径。',
     steps: [
       [
-        '数据分片',
-        '以不可变快照（Snapshot SHA-256）锁定语料与分词器，按 (dp_rank, worker_id) 二级切分逻辑槽位。后台四层缓存异步预热，主循环显式签收已消费游标，杜绝读取偏移覆盖消费边界。',
+        '样本分片',
+        '同一张图片为什么在多个进程里出现？',
+        'TP 组里的多个进程可能共同处理一批样本。先在真正的数据副本之间核对逻辑槽位，再查 IterableDataset 是否为各 worker 分区。固定输入清单，单独改变 worker 数，检查实际消费的槽位与切片。',
+        '#note/resume', '对账读取与消费游标',
       ],
       [
         '并行映射',
-        '强约束将高频 TP 通信留在单机 8 卡 NVLink 域；跨机优先用 PP 切层（首尾 stage 少切 1–2 层抵消 Embedding/LM Head），剩余卡数分配给 DP + ZeRO-1/2。启动前强制校验 PCIe LnkSta、NVLink 与 NIC 固件。',
+        '节点数翻倍，步时为什么没有减半？',
+        '先固定全局有效目标数。把通信频繁的 TP 放在近邻设备，再用 PP 分摊模型。若最慢一级包含视觉编码器或输出头，按计算时间和在途激活重新分层。每一级层数相同不保证同时完成。',
+        'systems/fabric.html#placement', '查看进程组放置与通信开销',
       ],
       [
-        '梯度同步',
-        '反向按参数就绪顺序排布静态连续梯度桶（零动态 malloc），通信流与计算流通过非阻塞 CUDA Event 握手。开启 CUDA_DEVICE_MAX_CONNECTIONS=1 与 expandable_segments，稳定压低 step p99/p50 ≤ 1.08。',
+        '梯度归约',
+        '哪个桶真正挡住了参数更新？',
+        '把梯度就绪、集合通信提交、设备完成与下一次使用串起来。若有一个副本拿到图像最晚，先回放预解码输入。若各副本同时到达，再只改桶大小，看能否缩短最后一段暴露的通信时间。',
+        '#note/straggler', '切换输入等待，复算整步时长',
       ],
       [
         '状态提交',
-        '在 optimizer.step() 清空梯度后截取同代快照：模型、FP32 优化器状态、GradScaler/FP8 amax、逐 rank RNG 与数据消费游标。先同步拷贝至 Pinned Host，再后台限速刷盘并原子发布清单。',
+        '下一步开始写动量时，旧快照已经冻结了吗？',
+        '在同一次更新边界保存模型、优化器、随机状态和已消费的数据进度。确认异步暂存完成再允许改写被保存的状态。写盘完成并校验所有分片后才发布清单。比较连续运行与恢复后的第一批目标和梯度。',
+        'systems/sources.html#checkpoint', '对照三个框架的检查点实现',
       ],
     ],
     tradeoff:
-      '拉高 PP 级数能线性分摊静态权重显存，却会放大 1F1B 气泡 (PP−1)/M 与 Stage 0 在途激活峰值。配置选型时必须锁定全局有效 token 批量，同时验收有效 token/s、p99 尾延迟、分配器重试次数与断电重分片恢复时间。',
+      '先看容量，再看等待。以理想均衡的非交错流水线为例，P 级、M 个微批的空闲占比约为 (P−1)/(M+P−1)。P = 4 时，M 从 4 提到 12，空闲占比由 3/7 降到 3/15。若同时扩大了全局批量，就不能把差异都归给流水线。用相同目标预算复测步时分布、有效目标吞吐和恢复后的首步。',
   },
   mid: {
     name: '中训练',
-    title: '换语料、拉长窗口，逐变量拆解验证',
+    title: '换了领域又拉长窗口，收益究竟从哪里来？',
     intro:
-      '中训练承接基座预训练与指令微调之间的领域增强和长上下文扩展（4K → 32K/128K）。核心原则是将「领域配比变化」「窗口长度扩展」「并行/内核切换」拆为三个独立变更，让每次回归都能精确归因到单个变量。',
+      '把通用图文模型适配到视频与机器人轨迹时，数据配比、窗口长度和执行内核可能同时变化。先留一个短窗基线，每次只引入一项变化，再看哪些结论能延续到完整训练。',
     steps: [
       [
-        '基座评测',
-        '锁定起始 checkpoint、分词器与防泄漏评测快照，建立通用能力、领域知识与多长度区间（4K/16K/32K/128K）基线分数，并同步采集全 PP stage 的初始显存与吞吐基线。',
+        '基座对照',
+        '起点是否相同？',
+        '固定起始权重、分词器、图像处理、轨迹切片和评测清单。在原窗口上建立通用与领域两套分数，按长度保留有效目标数和峰值显存。后续不能沿用截断比例不同的总均分。',
+        'systems/training-101.html#embodied', '核对机器人轨迹与回合边界',
       ],
       [
         '领域混合',
-        '按扣除 padding 后的真实有效 token 统计配比（若领域长文均值是通用文档的 4 倍，等篇数采样会让领域 token 飙升至 80%）。在固定窗口下完成配比消融，并监控通用验证集遗忘曲线。',
+        '按篇数采样，实际训练了多少领域内容？',
+        '假设两类文档篇数相同，领域文档平均长度为通用文档的四倍，按输入位置就已占 80%。再分开统计视觉前缀、有效监督和 padding。固定窗口只调配比，同时检查领域提升与通用能力回退。',
+        'systems/training-101.html#mixture', '改变混合比例并重算贡献',
       ],
       [
         '窗口扩展',
-        '分档拉长序列并按 ΣL_i² 分桶组批。单篇长文开启 Zig-Zag Context Parallelism 与选择性重计算，并用 Chunked Fused Cross-Entropy 削平末级 LM Head 18 GiB+ 显存尖峰；短文打包强制通过单变量 logits 隔离单测。',
+        '长样本没变多，哪一级先超出显存？',
+        '固定混合清单，先单独拉长窗口。分别看在途激活、输出头与临时工作区。若单条长序列放不下就试 CP。若短文打包才发生漂移，先检查文档间可见性、位置约定与监督边界。',
+        '#note/packing', '对比连续因果与分段掩码',
       ],
       [
-        '异构与精度验收',
-        'NV/PPU 混训与长窗口内核升级先过 FP64/FP32 单算子对齐、500 步双轨 loss 回归（相对差 < 0.5%）与多位置大海捞针检索测试，确认正确性达标后再接收吞吐收益。',
+        '执行路径',
+        '误差是形状引起，还是设备实现引起？',
+        '先在原设备重放长窗口，再固定权重、输入和上游梯度，只替换一个算子或传输路径。检查输出、反向、归约和优化器的一步差异。若单步正确，继续验证长跑与恢复。',
+        'systems/fusion.html#proof', '用相邻位置的扰动排查融合算子',
       ],
     ],
     tradeoff:
-      'Context Parallelism 以 Ring K/V 通信带宽换取序列激活显存的线性下降，但会直接吃掉 DP 副本数（如 CP 1→4 使 DP 32→8）。为维持全局批量必须按比例放大梯度累积步数，并重新核算通信重叠效率。',
+      '固定卡数及 TP、PP，CP 从 1 提到 4 时，DP 从 32 降到 8。每微批序列数和长度不变，若要保持全局序列数就把累积次数乘四。若长度也变成四倍，先按新窗口重算有效目标数。验收时并列检查长短任务、峰值余量和每秒有效目标数。',
   },
-  post: {
-    name: '后训练',
-    title: '把采样、评分、学习与发布接成确定性闭环',
-    intro:
-      '统一后训练框架把 Rollout 采样、Verifier 评分、Replay 队列、Learner 更新与 Evaluation 发布解耦为强契约接口。SFT 严控模板边界与全局有效分母，在线 RL 则用策略版本与行为概率守住异步吞吐下的算法稳定性。',
-    steps: [
-      [
-        '监督微调',
-        '按对话轮次逐段 tokenize 并同步生成 assistant-only 掩码，强制覆盖 EOS 终止符、过滤全 -100 空监督样本。多卡 DDP/累积先汇总全局有效 token 总数，彻底消除短回答梯度权重放大偏差。',
-      ],
-      [
-        '策略采样',
-        '经 NCCL/IPC 权重桶热同步发布新策略并等待采样器指纹 ACK。轨迹在生成启动瞬间绑定不可变 policy_version，落盘与训练端采样分布严格一致的 behavior_logp；长生成可挂 EAGLE-3/MTP 草稿加速。',
-      ],
-      [
-        '评分与学习',
-        '评分端显式区分超时、截断与答案错误并绑定 scorer_version。Replay 队列施加信用额度背压，对长思维链采用分桶配额或 Partial Rollout，防止硬版本过滤系统性清洗高难推理样本。',
-      ],
-      [
-        '评测与发布',
-        '上线前必跑「零滞后同权重 logp 对账」（要求 p99 偏差 < 1.5e-2）与固定提示集复述/截断检查。按请求区间观测 p95 TTFT/ITL、有效进入梯度的轨迹 goodput 与 KL 散度曲线。',
-      ],
-    ],
-    tradeoff:
-      '提高异步采样并发可迅速填满学习器算力，却会放大队列滞后与 off-policy 漂移。真正决定迭代速度的不是原始采样 token/s，而是「未触发 KL 失控、无长度偏置且有效参与梯度更新的轨迹产出」。',
-  },
+  post: { name: '后训练' },
 }
 
+const trainingNotes = ['pre', 'mid'].flatMap((stage) => NOTES.filter((n) => n.stage === stage))
+const postNotes = NOTES.filter((n) => n.stage === 'post')
+const postTraining = 'https://yunhe12x.github.io/post-training-101/?lang=zh'
+
 const noteTags = {
-  straggler: ['NCCL · Nsight · RoCE', '12 min'],
-  resume: ['DCP · Cursor · RNG', '10 min'],
-  context: ['70B 显存 · 1F1B · CP', '11 min'],
-  packing: ['FlashAttn · RoPE · Mask', '10 min'],
-  rollout: ['GRPO · LogP · 背压', '11 min'],
-  'sft-loss': ['ChatML · DDP 分母', '10 min'],
-  'alloc-watchdog': ['Allocator · Watchdog', '9 min'],
-  'hetero-sync': ['NV/PPU · RDMA · 精度', '10 min'],
+  straggler: ['NCCL · Nsight · Rank', '四卡时间线', '核对整步收益'],
+  resume: ['DCP · 数据游标 · RNG', '中断回放', '验证缩容恢复'],
+  context: ['70B · 1F1B · CP', '显存预算', '重算全局批量'],
+  packing: ['FlashAttention · RoPE', '掩码实验', '排查多卡边界'],
+  rollout: ['GRPO · LogP · 背压', '轨迹筛选', '验收有效吞吐'],
+  'sft-loss': ['聊天模板 · DDP', '梯度分母', '核对生成模板'],
+  'alloc-watchdog': ['Allocator · Watchdog', '跨流依赖', '选择恢复方案'],
+  'hetero-sync': ['NV / PPU · RDMA', '归约反例', '核对合流条件'],
 }
 
 const reader = $('#reader'),
@@ -104,14 +99,14 @@ const escapeText = (text) => {
 }
 
 function entry(note) {
-  const index = String(NOTES.indexOf(note) + 1).padStart(2, '0')
-  const [tags, readTime] = noteTags[note.id] || ['Field Note', '8 min']
+  const index = String((note.stage === 'post' ? postNotes : trainingNotes).indexOf(note) + 1).padStart(2, '0')
+  const [tags, example] = noteTags[note.id] || ['Field Note', '工程手记']
   return `<a class="entry ${note.stage}" href="#note/${note.id}">
     <small>${index} / ${stages[note.stage].name}</small>
     <div class="entry-body">
       <h3>${escapeText(note.title)}</h3>
       <p>${escapeText(note.summary)}</p>
-      <div class="entry-tags"><span>${escapeText(tags)}</span><em>${escapeText(readTime)}</em></div>
+      <div class="entry-tags"><span>${escapeText(tags)}</span><em>${escapeText(example)}</em></div>
     </div>${arrow}</a>`
 }
 
@@ -124,15 +119,23 @@ function updateReaderProgress() {
 reader.addEventListener('scroll', updateReaderProgress, { passive: true })
 
 function showStage(key) {
+  if (key === 'post') {
+    $('#meta').textContent = '后训练  /  延伸阅读'
+    article.innerHTML = `<h2 id="title">回答错了，先查监督还是采样？</h2>
+      <p>指令微调里，先核对哪些目标真的贡献了梯度。在线学习里，再追一条回答由哪版策略生成、最终有没有被学习器使用。完整的算法与执行过程在后训练专题。</p>
+      <a class="next" href="${postTraining}#loop">进入 Post-Training 101 ${arrow}</a>
+      <h3>两个可单独复查的问题</h3>${postNotes.map(entry).join('')}`
+    return
+  }
   const stage = stages[key]
   $('#meta').textContent = stage.name + '  /  阶段架构'
   article.innerHTML = `<h2 id="title">${stage.title}</h2><p>${stage.intro}</p>
-    <h3>训练流程</h3>
+    <h3>沿一次更新逐段检查</h3>
     <div class="flow" role="group" aria-label="查看各环节的设计">
       ${stage.steps.map(([label], i) => `<button><b>0${i + 1}</b>${label}</button>`).join('')}
     </div>
-    <p id="step" aria-live="polite"></p>
-    <h3>架构取舍</h3><p>${stage.tradeoff}</p>
+    <div id="step" aria-live="polite"></div>
+    <h3>${key === 'pre' ? '把流水线填满后，批量也变了吗？' : '扩大 CP 后，还在比较同一个批量吗？'}</h3><p>${stage.tradeoff}</p>
     <h3>相关排障手记</h3>${NOTES.filter((n) => n.stage === key)
       .map(entry)
       .join('')}`
@@ -140,19 +143,29 @@ function showStage(key) {
   steps.forEach((button, i) => {
     button.onclick = () => {
       steps.forEach((b) => b.setAttribute('aria-pressed', b === button))
-      $('#step').textContent = stage.steps[i][1]
+      const [, question, check, href, text] = stage.steps[i]
+      $('#step').innerHTML = `<strong>${escapeText(question)}</strong><p>${escapeText(check)}</p>
+        <a href="${href}">${escapeText(text)} →</a>`
+      updateReaderProgress()
     }
   })
   steps[0].click()
 }
 
 function showNote(note) {
-  const [tags] = noteTags[note.id] || ['']
-  $('#meta').textContent = stages[note.stage].name + '  /  排障手记' + (tags ? '  ·  ' + tags : '')
-  const next = NOTES[(NOTES.indexOf(note) + 1) % NOTES.length]
+  const [, example, checkLabel] = noteTags[note.id] || ['', '排障手记', '查看文末判断']
+  $('#meta').textContent = stages[note.stage].name + '  /  ' + example
+  const collection = note.stage === 'post' ? postNotes : trainingNotes
+  const next = collection[(collection.indexOf(note) + 1) % collection.length]
   article.innerHTML = `<h2 id="title">${escapeText(note.title)}</h2>
-    <p class="article-lead">${escapeText(note.summary)}</p>${note.html}
+    <p class="article-lead">${escapeText(note.summary)}</p>
+    <p><a href="#note/${note.id}/check" data-check>${escapeText(checkLabel)} ↓</a>　　
+      ${note.stage === 'post' ? `<a href="${postTraining}#${note.id}">后训练实验 ↗</a>` : `<a href="#stage/${note.stage}">${stages[note.stage].name}流程 →</a>`}</p>
+    ${note.html}
     <a class="next" href="#note/${next.id}">下一篇 · ${escapeText(next.title)}${arrow}</a>`
+  const checkHeading = [...article.querySelectorAll('h3')].at(-1)
+  checkHeading.tabIndex = -1
+  checkHeading.dataset.checkpoint = ''
   article.querySelectorAll('a[href^="https://"]').forEach((link) => {
     link.target = '_blank'
     link.rel = 'noopener'
@@ -163,23 +176,29 @@ function showNote(note) {
 }
 
 function route() {
-  const [type, id] = location.hash.slice(1).split('/')
+  const [type, id, part] = location.hash.slice(1).split('/')
   const note = type === 'note' && NOTES.find((n) => n.id === id)
   const stage = note?.stage || (type === 'stage' && Object.hasOwn(stages, id) && id)
   if (!stage) {
     reader.close()
-    document.title = '千卡训练手记 · Cluster Notes'
+    document.title = '分布式训练框架 · 预训练与中训练'
     return
   }
   finder.close()
   reader.className = stage
-  if (note) showNote(note)
-  else showStage(stage)
-  document.title = $('#title').textContent + ' · 千卡训练手记'
+  if (!note) showStage(stage)
+  else if (!reader.open || article.dataset.note !== note.id) showNote(note)
+  article.dataset.note = note?.id || ''
+  document.title = $('#title').textContent + ' · 分布式训练框架'
   if (!reader.open) reader.showModal()
   reader.scrollTop = 0
+  const check = note && part === 'check' && article.querySelector('[data-checkpoint]')
+  if (check) {
+    reader.scrollTop = check.getBoundingClientRect().top - reader.querySelector('.dialog-head').getBoundingClientRect().bottom - 10
+  }
+  const focusTarget = check || reader.querySelector('.dismiss')
+  focusTarget.focus({ preventScroll: true })
   updateReaderProgress()
-  reader.querySelector('.dismiss').focus({ preventScroll: true })
 }
 
 function dismiss(dialog) {
@@ -187,7 +206,9 @@ function dismiss(dialog) {
   if (history.state?.fromSection) {
     history.back()
   } else {
-    const section = location.hash.startsWith('#stage/') ? 'stages' : 'notes'
+    const section = reader.classList.contains('post')
+      ? 'post-training'
+      : location.hash.startsWith('#stage/') ? 'stages' : 'notes'
     history.replaceState(null, '', '#' + section)
     route()
     document.getElementById(section).scrollIntoView({ behavior: 'instant' })
@@ -253,11 +274,12 @@ function filter(key) {
   $('#filters')
     .querySelectorAll('button')
     .forEach((b) => b.setAttribute('aria-pressed', b.dataset.filter === key))
-  $('#entries').innerHTML = NOTES.filter((n) => key === 'all' || n.stage === key)
+  $('#entries').innerHTML = trainingNotes.filter((n) => key === 'all' || n.stage === key)
     .map(entry)
     .join('')
 }
 for (const [key, stage] of Object.entries({ all: { name: '全部' }, ...stages })) {
+  if (key === 'post') continue
   const button = document.createElement('button')
   button.dataset.filter = key
   button.textContent = stage.name
@@ -267,14 +289,22 @@ for (const [key, stage] of Object.entries({ all: { name: '全部' }, ...stages }
 
 function search() {
   const words = query.value.trim().toLowerCase().split(/\s+/)
-  const matches = NOTES.filter((n) => {
-    const index = [stages[n.stage].name, n.title, n.summary, n.html.replace(/<[^>]*>/g, ' ')]
+  const cases = [...document.querySelectorAll('.debug-cases a')].filter(link => {
+    const index = (link.textContent + ' ' + link.dataset.terms).toLowerCase()
+    return words.every(word => index.includes(word))
+  }).map(link => {
+    const [topic, title, label] = [...link.children].map(node => escapeText(node.textContent))
+    return `<a class="entry pre" href="${link.getAttribute('href')}"><small>排障实验</small>
+      <div class="entry-body"><h3>${title}</h3><p>${topic} · ${label}</p></div>${arrow}</a>`
+  })
+  const matches = trainingNotes.filter((n) => {
+    const index = [stages[n.stage].name, ...(noteTags[n.id] || []), n.title, n.summary, n.html.replace(/<[^>]*>/g, ' ')]
       .join(' ')
       .toLowerCase()
     return words.every((word) => index.includes(word))
   })
   $('#results').innerHTML =
-    matches.map(entry).join('') || '<p>没有找到相关手记，试试「显存」「NCCL」「RoPE」或「采样」。</p>'
+    cases.concat(matches.map(entry)).join('') || '<p>没有找到相关内容，试试「eBPF」「壁仞」「JAX」或「数据」。</p>'
 }
 function openSearch() {
   if ($('dialog[open]')) return
@@ -305,8 +335,8 @@ document.addEventListener('keydown', (event) => {
   if (event.key === 'Escape') menu(false)
 })
 
-initTopology()
-initSystemMap()
+initWorkload(initTopology(), initSystemMap())
+initAlgorithms()
 filter('all')
 highlightNav()
 route()

@@ -1,91 +1,64 @@
 <!-- pre -->
 
-# 断点恢复后，为什么同一批样本又出现了？
+# 断点恢复后，同一批样本为什么又出现了？
 
-把优化器提交边界、逻辑数据游标、异步预取队列和打包器残余缓冲彻底解耦，让模型权重与数据进度永远处于同一个原子代次。
+先确认重放的是尚未提交的工作，还是已经计入权重的样本。用一串单调编号，把预取、消费、更新和清单发布四个时刻分开。
 
-## 权重能正常加载，数据流却悄悄漂移了
+## 先判断应该从 401 还是 417 开始
 
-千卡预训练平均每隔十几个小时就会遇到一次硬件故障或抢占重启。最隐蔽的事故不是「加载 checkpoint 报错」，而是**训练顺利恢复、loss 曲线肉眼无明显尖刺，但事后审计发现部分语料被重复训练了两遍，另一些长尾分片被永久跳过**。
-
-根本原因在于：训练循环、数据预取器和分布式存储各自按不同的时钟推进：
-
-1. **读取游标 ≠ 消费游标**：假设第 100 次参数更新（`global_step = 100`）完成时，某 DP 副本恰好消费了逻辑槽位 1–400 的样本。为了隐藏 I/O 延迟，DataLoader 配置了 `num_workers=4, prefetch_factor=4`，后台进程早已读到第 416 条并塞进了内存队列。如果 checkpoint 直接序列化底层文件读取偏移（416），恢复后 401–416 这 16 条样本将人间蒸发。
-2. **多进程 IterableDataset 重复遍历**：PyTorch 中如果仅按 `dp_rank` 切分语料流而漏掉了 `torch.utils.data.get_worker_info()` 的二级切分，同一节点内的 4 个 worker 会各自独立从头读同一份分片，恢复后重复倍率进一步放大。
-3. **序列打包器的半满缓冲区（Packer Residual Buffer）**：中长上下文预训练通常把多篇文档拼成定长窗口。第 100 步提交时，打包器里可能还攒着半条文档（例如 3,100 个 token，等待下一篇拼满 8,192）。如果只存了文档 ID 而没存打包残余或精确切片偏移，恢复后第一个微批就会发生长度和内容错位。
-4. **异步持久化竞态（Async Checkpoint Corruption）**：为了不阻塞 GPU，很多平台把参数和状态异步拷贝到主机内存再刷盘。如果还没拷贝完 `optimizer.state` 就启动了第 101 步 `optimizer.step()`，落盘的其实是「第 100 步权重 + 半个第 101 步动量」的撕裂快照。
+构造一次预训练恢复。第 100 次更新已经计入逻辑槽位 1 到 400，后台预取读到了 416。此时存下一份完整快照，然后重启。前提是这份快照已成功发布。
 
 ```text
-正确消费边界（step=100 提交点）:
-  已参与更新: ... [397] [398] [399] [400]  |  待消费: [401] [402] [403] ...
-                                           ^
-  后台预取队列已读入（未参与梯度更新）:       | [401..416]  <- 崩溃后必须丢弃并重放
-
-错误按读取游标恢复: ... 399 400 | [漏掉 401..416] | 417 418 419 ...
-错误按 epoch 恢复: ... 399 400 | [重放 001..400] | 401 402 ...
+模型已计入        397 398 399 400 │
+后台已预取                        │ 401 … 416
+恢复后应读取                      │ 401 402 403 …
+错误使用读取偏移                  │             417 …
 ```
 
-## 最小确定性对账实验：先用单调样本 ID 抓第一次偏离
+从 417 开始会漏掉 16 个槽位。从本轮开头重放则会让前 400 个槽位再贡献一次梯度。如果第 100 步只写了一半文件，最近一次完整提交在第 99 步，就应该连同第 100 步的数据一起回放。
 
-排查数据恢复问题时，千万不要直接看真实语料的 loss 曲线（随机梯度噪声会掩盖 1% 的样本错位）。在 CI 和上线门禁中，用一套**确定性 ID 对账测试**验证：
+> 原始文档 ID 可以重复。带放回采样、跨轮重访和一篇文档的多个切片都可能合法。对账键要能区分计划中的每次出现，例如“数据快照、混合窗口、全局槽位、文档切片”。只比较去重后的 ID 集合会掩盖次数错误。
 
-- 把语料替换成带唯一单调 `sample_id` 的合成流，固定全局种子与 `torch.use_deterministic_algorithms(True)`（小规模单节点验证）。
-- **路径 A（连续路径）**：从 step 0 连续跑到 step 200，每步记录每个 `dp_rank` 消费的 `(step, microbatch, sample_ids[], valid_tokens, lr, loss, grad_norm)`。
-- **路径 B（中断恢复路径）**：在 step 100 落盘并强制 `SIGKILL` 退出，换新进程从 step 100 恢复并跑到 step 200。
-- **逐位比对**：在 step 101–200 之间，任何一条 `sample_id` 顺序不一致、`valid_tokens` 不同，或 `lr` / `grad_norm` 出现超出浮点归约噪声的跳变，直接定位第一个偏离的微批。
+## 找出第一条不一致记录
 
-## 工程设计：把一次 Checkpoint 定义为三层边界的原子事务
-
-### 1. 更新边界（Training State Snapshot）
-
-只在 `optimizer.step()` 完成、`optimizer.zero_grad()` 清空累积梯度之后截取快照。状态清单必须一次打包完整，缺一不可：
+固定数据清单、分词器、采样种子、并行拓扑和微批形状。一条路径连续跑，另一条在第 100 步提交后重新创建进程。对照下一次更新，先比每个微批的输入与有效目标，再比学习率、梯度和更新后的权重。这里的编号仅用于复现。
 
 ```python
-# 完整的 Stateful Checkpoint 契约（配合 PyTorch DCP 使用）
-checkpoint_state = {
-    "meta": {
-        "schema_version": "ckpt.v3",
-        "global_step": global_step,
-        "consumed_tokens": total_valid_tokens,  # 扣除 padding 的真实有效 token
-        "parallel_topology": {"tp": tp, "cp": cp, "pp": pp, "dp": dp},
-    },
-    "model": ModelState(model),                 # DCP 自动按 FSDP/TP/PP 分片元数据存储
-    "optimizer": OptimizerState(model, optim),  # FP32 master weights + exp_avg + exp_avg_sq
-    "lr_scheduler": scheduler.state_dict(),
-    "grad_scaler": scaler.state_dict() if use_fp16 else None,
-    "fp8_amax_history": fp8_state if use_fp8 else None,  # 延迟缩放历史，遗漏会导致恢复后首步溢出
-    "rng": {
-        "python": random.getstate(),
-        "numpy": np.random.get_state(),
-        "torch_cpu": torch.get_rng_state(),
-        "torch_cuda": torch.cuda.get_rng_state(),  # 每个 rank 独立保存，防止 dropout 退化
-    },
-    "data_cursor": dataloader.state_dict(),     # 精确到已消费槽位，绝非预取偏移
-}
+from itertools import zip_longest
+
+# records 按全局逻辑槽位输出，保留重复出现次数
+def first_mismatch(continuous, restarted):
+    missing = object()
+    for pos, (a, b) in enumerate(zip_longest(
+            continuous, restarted, fillvalue=missing)):
+        if a != b:
+            return pos, a, b
+    return None
 ```
 
-### 2. 数据边界（Consumer-Driven Deterministic Cursor）
+| 最先不同的字段 | 保留一种竞争解释 | 下一次只改一项 |
+| --- | --- | --- |
+| 槽位总是超前一段 | 读取进度覆盖了消费进度 | 只改变预取深度，看缺口是否跟着变 |
+| 同槽位出现多次 | IterableDataset 的 worker 读取了相同副本 | 固定 DP 数，比较单 worker 和多 worker 的分区记录 |
+| 槽位一致，token 起点不同 | 打包窗口还残留半篇文档 | 刻意把提交点放在文档中间，核对残余与切片偏移 |
+| 数据一致，第一次更新就不同 | 优化器、随机状态或学习率进度不同代 | 不再改采样器，逐项核对更新前后的状态 |
 
-数据进度不向后台预取器询问「你读到哪了」，而是由训练主循环在消费完每个微批时**显式签收（Ack）**该微批携带的逻辑位置元数据：
+例如打包器有 3,100 个 token 等待拼入 8,192 长的窗口。存下“最后一篇文档的 ID”还不够。可保存剩余切片及其顺序，也可以从更早的确定边界开始重建并校验下一包的 token 和掩码摘要。
 
-| 持久化字段 | 作用与工程约束 |
-| --- | --- |
-| `snapshot_id` & `manifest_sha256` | 锁定数据快照与分片列表，防止底层对象被静默覆盖后游标指向错位 |
-| `mix_seed` & `window_id` | 复现多语料配比与无放回打乱序列（使用基于 Feistel/Philox 的 O(1) 置换，无需把十亿级索引表存入 checkpoint） |
-| `dp_rank` / `worker_id` 消费水位 | 每个 `(dp_rank, worker_id)` 独立记录 `last_committed_slot`，恢复时所有后台预取器直接 `seek(last_committed_slot + 1)` |
-| `packer_state` | 保存未凑满窗口的残余 `(sample_id, token_offset)`，或约定每个更新步边界对齐打包窗口（可避免序列化大段原始 token） |
+## 什么状态可以一起发布？
 
-### 3. 提交边界（Two-Phase Atomic Publish + Copy-on-Write）
+**先冻结一个更新边界。** 选择梯度累积完成、优化器与学习率调度状态确定的时刻。若溢出导致跳步，分别记录尝试次数、成功更新次数、已消费目标数和是否重放该批。若允许在累积中途保存，还得携带已积累梯度和微批位置。
 
-- **两阶段发布**：所有 rank 先写入临时目录 `ckpt_step_00100.staging/`；全部写入并调用 `fsync` 完成后，Rank 0 校验所有分片数量、字节大小与 CRC32C/XXH3 校验和，再把最终清单文件原子写入（本地/并行文件系统用 `os.rename`，对象存储用条件写入 `latest_committed.json`）。恢复调度器只认已发布的清单，彻底忽略任何 `.staging` 残骸。
-- **异步写盘防撕裂**：使用 `torch.distributed.checkpoint.async_save` 时，必须在 GPU→Pinned Host 同步拷贝（Staging Phase）完成后，才放行主训练线程进入第 `step + 1` 步的 `optimizer.step()`；后台线程仅负责把已冻结的 CPU 内存块异步刷往并行文件系统或对象存储，并通过信号量限制最多 1 个在途后台落盘，防止主机内存被持续积压打爆。
+**再冻结输入进度。** 主循环按实际消费确认槽位，异步完成有空洞就同时记录空洞。保存数据版本、混合种子、各分区进度和打包器状态。Python、NumPy、各设备 RNG，以及启用的 GradScaler 或 FP8 缩放历史随同代状态保存。普通 DataLoader 不会自动替自定义采样器完成这些工作。
 
-## 弹性扩缩容：DP 数量改变后怎么验？
+**最后发布清单。** 后台保存时，模型或动量再次改写前要确认取快照的一侧已拥有独立副本。暂存完成与持久化完成是两个条件。各分片写入独立代次，汇齐校验和及版本，再按存储系统支持的原子提交语义发布清单。恢复端拒绝缺片或校验失败的代次，回退时权重和游标一起回退。
 
-真实千卡训练经常在挂掉 1 台 8 卡节点且无备机时，需要把 `DP = 32` 缩成 `DP = 31`（或 `DP = 16` + 翻倍梯度累积）继续跑。此时简单的「按 rank 恢复本地游标」会直接失效：
+## 改了 DP 数，还应该逐 rank 相等吗？
 
-1. **统一回收到全局序列**：把旧拓扑下各 `dp_rank` 的已消费区间归并为一个全局已消费集合（或全局水位 `global_slot_cursor` + 少量空洞列表），按新 `DP_new` 重新切片分配剩余逻辑槽位。
-2. **维持全局有效批量**：若 `DP` 减半，则把 `grad_accum_steps` 翻倍，确保 `GBS = micro_batch × grad_accum × DP` 不变，避免 AdamW 有效噪声尺度与学习率不匹配。
-3. **验证重分片正确性**：PyTorch DCP 在 `load()` 阶段能自动重切 FSDP/DDP/TP 权重与优化器分片，但数据采样器的逻辑覆盖必须通过独立断言校验——对恢复前后合并的样本集合检查：**无重复（Duplicate = 0）、无遗漏（Missing = 0）、各语料源有效 token 占比偏差 < 0.1%**。
+不再要求原 rank 继续读原槽位。把已消费区间归并到全局逻辑序列，按新副本数分配剩余部分。PyTorch DCP 可在受支持的状态布局间重分片，数据分配规则仍由输入系统负责。
 
-延伸阅读：[PyTorch DCP 分布式检查点与重分片](https://docs.pytorch.org/tutorials/recipes/distributed_checkpoint_recipe.html) · [PyTorch StatefulDataLoader 与多 Worker 数据切分](https://docs.pytorch.org/docs/stable/data.html)
+若每微批序列数和长度不变，DP 从 32 缩到 16，梯度累积次数翻倍可保持全局序列数。换成变长输入，继续核对每次更新的有效目标数、各来源占比与归一化分母。归约顺序变化时，先按约定容差验一步更新，再看连续训练趋势。
+
+我会额外在两处中断写入。清单发布前中断，应只恢复上一代。发布后中断，应接上新一代。两种路径都核对逻辑覆盖、合法重复次数和第一个恢复步的损失分母，再记录恢复耗时。
+
+[PyTorch 分布式检查点的暂存与加载](https://docs.pytorch.org/docs/2.15/distributed.checkpoint.html) · [多进程数据加载](https://docs.pytorch.org/docs/2.15/data.html) · [检查打包边界](#note/packing)

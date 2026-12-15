@@ -1,0 +1,63 @@
+/* Inherit the training source atlas typography and layout. */
+.deep-hero h1 span, #gang h3 span { display: inline-block; }
+#lab { padding-top: 26px; }
+#lab .scenario { display: flex; gap: 14px 26px; flex-wrap: wrap; justify-content: space-between; }
+#lab .framework-select { margin: 0; }
+.options { display: flex; flex-wrap: wrap; gap: 4px 20px; }
+.options label { display: flex; gap: 8px; align-items: center; font-size: .9rem; cursor: pointer; min-height: 34px; }
+.options input { accent-color: var(--accent); width: 16px; height: 16px; margin: 0; }
+#placement { margin-top: 22px; }
+#placement .atlas-detail { grid-template-columns: 1fr 1fr; }
+.inventory, .diagnosis { padding: clamp(18px, 2.3vw, 28px); }
+.inventory { border-right: 1px solid var(--line-strong); }
+.inventory .source-kicker, .diagnosis .source-kicker { margin-bottom: 10px; }
+.node-grid { display: grid; grid-template-columns: .85fr 1.3fr 1.3fr .6fr; gap: 9px; padding: 8px 0; color: var(--sub); font: .8rem/1.45 var(--mono); }
+#nodes .node-grid { color: var(--ink); border-top: 1px solid var(--line); font-size: .94rem; }
+.node-grid > :last-child { text-align: right; }
+.gpu-pool { display: flex; gap: 9px; align-items: center; }
+.gpu-pool > i { display: flex; gap: 3px; width: 49px; padding: 2px; border-radius: 4px; background: #182837; }
+.gpu-pool i i { background: var(--accent); width: 9px; height: 14px; border-radius: 2px; }
+.gpu-pool:nth-child(3) i i { background: var(--blue); }
+.gpu-pool > i:empty { height: 18px; }
+#counts, .deep-wrap .reading-note { font-size: .86rem; margin: 14px 0 0; color: var(--sub); }
+.diagnosis h3 { font-size: 1.26rem; margin: 0 0 10px; line-height: 1.5; }
+.diagnosis p { margin: 0 0 12px; font-size: .93rem; }
+.diagnosis a { text-decoration: none; font-size: .91rem; }
+.deep-wrap > section > .source-kicker { margin-bottom: 8px; }
+.deep-wrap article.atlas-detail { margin-top: 26px; border: 1px solid var(--line-strong); border-radius: 12px; background: var(--pane); }
+.path-summary { background: linear-gradient(140deg, #101f2b, transparent 72%); border-radius: 12px 0 0 12px; }
+.path-summary code { font: .9em/1.7 var(--mono); color: var(--ink); overflow-wrap: anywhere; }
+.checkpoint p { margin-bottom: 0; }
+.source-list { list-style: none; margin: 0; padding: clamp(20px, 2.6vw, 34px); }
+.source-list li { padding: 0 0 24px 22px; position: relative; }
+.source-list li:last-child { padding-bottom: 0; }
+.source-list li::before { content: ""; position: absolute; top: 9px; left: 0; width: 8px; height: 8px; border-radius: 50%; border: 1px solid var(--accent); }
+.source-list li:not(:last-child)::after { content: ""; position: absolute; top: 17px; left: 4px; width: 1px; bottom: -9px; background: #325368; }
+.source-list li:last-child::before { background: var(--accent); }
+.source-list li > b { color: var(--ink); font-size: .98rem; }
+.source-list li p { margin: 3px 0 7px; font-size: .9rem; }
+.source-list a { display: flex; align-items: baseline; justify-content: space-between; gap: 0 16px; flex-wrap: wrap; padding: 4px 0; text-decoration: none; font: .84rem/1.55 var(--mono); }
+.source-list a span { color: var(--sub); font-size: .76rem; }
+.source-list a:hover span { color: var(--accent); }
+#scale .decisions { margin-bottom: 0; }
+@media (max-width: 900px) {
+  #placement .atlas-detail { grid-template-columns: 1fr; }
+  .inventory { border-right: 0; border-bottom: 1px solid var(--line-strong); }
+  .path-summary { border-radius: 12px 12px 0 0; }
+  .source-list { padding: 18px; }
+  .source-list li { padding-left: 17px; }
+}
+@media (max-width: 700px) {
+  #lab .framework-select { width: 100%; }
+  #lab .framework-select button { font-family: inherit; font-size: .83rem; }
+  #lab .scenario { gap: 10px; }
+  .options { column-gap: 12px; }
+  .deep-bar nav { width: 100%; justify-content: space-between; }
+  .node-grid { gap: 3px; font-size: .73rem; }
+  .gpu-pool { gap: 4px; }
+  .gpu-pool > i { gap: 2px; width: 38px; }
+  .gpu-pool i i { width: 7px; }
+  .source-list a { padding-block: 6px; }
+  .source-list a span { width: 100%; }
+  .path-summary h3 { font-size: 1.17rem; }
+}

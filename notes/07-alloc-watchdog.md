@@ -1,79 +1,71 @@
 <!-- pre -->
 
-# 显存还剩 15 GB，为什么先 OOM 或触发 NCCL Watchdog？
+# 显存看似还有余量，为什么先报了 NCCL 超时？
 
-拆开 PyTorch CUDACachingAllocator 的段分裂碎片与异步通信流 `record_stream` 生命周期缺陷，切断「单卡分配重试阻塞 → 集合通信超时雪崩」的连锁故障。
+把第一个分配失败和最后一个成功的集合通信放在同一张表里。先确认哪个 rank 停止推进，再区分容量不足、缓存碎片和跨流复用。
 
-## 监控还有十几 GB 余量，作业却直接被 Watchdog 强杀
+## 监控里“还剩 15 GB”指什么？
 
-在千卡长跑作业里，有一类极难复现的幽灵故障：报错日志里最显眼的往往是 `[Rank 214] Watchdog caught collective operation timeout: WorkNCCL(SeqNum=84219, OpType=ALLREDUCE) ran for 600000 milliseconds`，仿佛是交换机丢包或网线松了；但去翻报错前几秒的同组其他卡日志，却发现 **Rank 511 既没死机也没断网，只是显存水位停在 64 GiB / 80 GiB，随后突然抛出一句 `CUDA out of memory` 或卡死在内存分配上**。
+假设一个变长微批到来后，某个 rank 停在临时张量分配，其余成员随后报告 Watchdog 超时。先保存同一进程组中各 rank 最后提交和完成的集合通信序号、操作类型、失败调用请求的字节数和时间。超时只说明在规定时间内没有完成，不能告诉我们是谁先停了。
 
-这两件事其实是同一根导火索：
+这里用一组构造数字纠正一个容易看错的量。假设某进程在 PyTorch 原生缓存分配器里保留了 70 GiB，其中活跃张量占 55 GiB。两者差 15 GiB。如果这些空间分散在带有活跃邻居的许多小块里，手头仍可能没有一块能直接满足 2 GiB 请求的空间。
 
-1. **段分裂碎片（Caching Allocator Fragmentation）**：PyTorch 默认的内存池以固定大小的 CUDA segment 向驱动申请大块显存，再切分成小 block 分配给张量。当变长微批、动态激活、临时通信桶交替申请不同尺寸的大张量时，内存池里充斥着大量互不相邻的空闲碎片（`reserved_bytes` 接近 79 GiB，但 `allocated_bytes` 只有 64 GiB）。
-2. **`cudaMalloc` 同步清空缓存触发非对称长停顿**：一旦某个 2 GiB 连续大张量找不到足够大的空闲 block，PyTorch 会触发 `retry_alloc`——先在**全局同步所有 CUDA Stream** 后尝试释放未使用的缓存块，再重新向驱动申请。单卡这一步阻塞可能长达数百毫秒甚至数秒；如果恰好处于集合通信窗口，或者此时另一张卡已经进入 `ncclAllReduce`，极端情况下还会引发流依赖环路，直接把整个千卡任务拖进 10 分钟 Watchdog 超时。
-3. **异步通信流上的 `record_stream` 隐患**：在手写 ZeRO / FSDP / 异构通信重叠时，如果计算流生产的张量直接交给通信流做 `all_reduce`，却忘了调用 `tensor.record_stream(comm_stream)`，计算流提前释放该张量后，CachingAllocator 会立刻把同一块显存复用给下一个算子，造成**静默数据踩踏（梯度变脏）**；反过来，如果对超大临时激活滥用 `record_stream`，在高频异步入队下会让内存块长时间无法被回收，导致 `reserved` 水位呈阶梯状持续上涨直至 OOM。
+但这还不足以解释 OOM。如果设备还有足够可申请的显存，分配器可能再取得新段。进一步核对设备可用量、调用发生时刻、其他驻留工作和 PyTorch 分配器之外的内存。某些 NCCL 缓冲不会出现在 [PyTorch 内存快照](https://docs.pytorch.org/docs/2.15/torch_cuda_memory.html)里。
 
-## 现场诊断：一眼区分「真泄漏」「碎片」与「通信死锁」
+## 同一个超时，四种不同的先兆
 
-遇到疑似显存或 Watchdog 故障时，第一时间拉取三个关键诊断截面：
+| 最先观察到的变化 | 下一次回放怎么改 | 若不符合预期 |
+| --- | --- | --- |
+| 对齐到每步同一位置，活跃张量持续增加 | 固定形状，缩短保留输出或历史指标的生命周期 | 若活跃量稳定，别急着称为显存泄漏 |
+| 活跃量反复回落，分裂后不可释放的字节和重试数增加 | 固定同一批长度，只改到达顺序 | 若不同顺序都在同一尺寸失败，重算真实峰值 |
+| 开通信重叠时才出错 | 保留同一算法，显式保护缓冲生命周期 | 若仍错，核对生产完成与消费开始的依赖 |
+| 内存平稳，组内操作次序或尺寸不同 | 固定批次，逐组核对操作签名和条件分支 | 若签名一致，继续查成员晚到与真正的传输延迟 |
 
-| 诊断指标 / 堆栈特征 | 真实显存泄漏 | 分配器碎片 / 重试雪崩 | 真实通信死锁 / 丢包 |
-| --- | --- | --- | --- |
-| `allocated_bytes.all.current` | 跨步单调阶梯上涨 | 稳定周期波动 | 冻结在最后一步 |
-| `reserved - allocated` 与 `inactive_split_bytes` | 较小且稳定 | **高达 8–20 GiB**，`num_alloc_retries > 0` | 无异常增长 |
-| `TORCH_NCCL_DUMP` Flight Recorder | 仅单卡抛出 OOM 后退出 | 单卡停在 `alloc` / `free`，其余同组卡全卡在同一个 `SeqNum` | 两批 rank 停在**不同的 `SeqNum` 或不同的通信组顺序** |
-| CPU 堆栈（`py-spy dump` / `eu-stack`） | 正常推进直至崩溃 | 卡在 `CUDACachingAllocator::malloc` → `cudaDeviceSynchronize` | 全组卡在 `ncclCommGetAsyncError` 或 `poll()` |
+在每个 rank 同一逻辑边界读计数器。记录增量才能分辨这次慢步和数小时前的重试。以下假设使用原生分配器，其他后端的部分统计项可能没有可比含义。
 
 ```python
-# 每 50 步轻量采集一次分配器健康度（纯主机统计，零 GPU 同步开销）
-def log_allocator_health(step: int, rank: int):
-    stats = torch.cuda.memory_stats()
-    alloc_gb = stats["allocated_bytes.all.current"] / 1024**3
-    resv_gb = stats["reserved_bytes.all.current"] / 1024**3
-    inactive_gb = stats["inactive_split_bytes.all.current"] / 1024**3
-    retries = stats["num_alloc_retries"]
-    if retries > 0 or inactive_gb > 4.0:
-        logger.warning(
-            f"[AllocAlert] step={step} rank={rank} "
-            f"alloc={alloc_gb:.2f}GiB resv={resv_gb:.2f}GiB "
-            f"frag={inactive_gb:.2f}GiB retries={retries}"
-        )
+import torch
+
+def sample(device):
+    s = torch.cuda.memory_stats(device)
+    return {
+        "live": s["allocated_bytes.all.current"],
+        "pool": s["reserved_bytes.all.current"],
+        "split": s["inactive_split_bytes.all.current"],
+        "retry": s["num_alloc_retries"],
+        "oom": s["num_ooms"],
+    }
+
+# before 和 after 是同一进程、同一设备的相邻快照
+def retried(before, after):
+    return after["retry"] - before["retry"]
 ```
 
-## 工程根治方案：四道硬防线
+[重试计数](https://docs.pytorch.org/docs/2.15/generated/torch.cuda.memory.memory_stats.html)增加表示底层分配失败后刷新缓存并重试。它本身没有给出暂停时长。把它与主机分配调用、GPU 空白段和同组其他成员的等待对齐，才能判断重试是否挡住了训练。
 
-### 1. 开启 CUDA 虚拟内存可扩展段（Expandable Segments）
+## 同一块显存有两种不同的依赖
 
-在 CUDA 11.4+ / PyTorch 2.1+ 环境下，这是治理变长训练碎片最立竿见影的开关——底层改用 CUDA Virtual Memory Management (`cuMemCreate` / `cuMemMap`)，把不连续的物理显存页映射成连续的虚拟地址空间，大幅消除 `inactive_split_bytes` 和 `num_alloc_retries`：
-
-```bash
-# 生产千卡推荐基线（需在 import torch 之前生效）
-export PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True,garbage_collection_threshold:0.8"
-```
-
-### 2. 用预分配静态通信桶替代每步动态拼接
-
-不要在反向钩子里每次 `torch.cat(grads)` 临时申请几百 MB 的新显存块来做 `AllReduce` / `ReduceScatter`。借鉴 Megatron / DeepSpeed 的 `DistributedDataParallel` 做法：
-- 在初始化阶段按反向就绪顺序一次性分配**静态连续梯度缓冲区（Flat Contiguous Grad Buffer）**，每个参数的 `.grad` 直接作为该连续缓冲区的零拷贝 view（`buffer[offset : offset + numel].view_as(param)`）。
-- 通信流直接对静态切片发起 `reduce_scatter_tensor`，**彻底零动态分配、零 `record_stream` 回收抖动**。
-
-### 3. 精确控制跨流生命周期：事件屏障优于无脑 `record_stream`
-
-对于必须跨计算流与通信流交接的动态激活（如 PP P2P 或 CP Ring K/V 块），尽量使用**固定容量的双缓冲环形池（Double-Buffered Ring Pool）**配合显式 `cudaEvent` 握手：
+计算流生产张量，另一条流读它。消费者要等数据准备好，分配器还要知道最后一次使用何时结束。下面用一次读操作替代通信，单独演示这两件事。
 
 ```python
-# 正确的显式双缓冲同步模式：无动态 malloc，无 record_stream 延迟回收堆积
-send_event.record(compute_stream)          # 1. 计算流写完当前块，打下就绪事件
-comm_stream.wait_event(send_event)         # 2. 通信流等待该事件后才发起异步发送
-work = dist.isend(send_buf, dst=peer)      # 3. 仅在通信流上读取 send_buf
-# 4. 下一轮复用 send_buf 前，必须等待本轮通信完成事件（而非直接覆盖）
-work.wait()                                # 或在 GPU 侧 wait_event(comm_done_event)
+# x 已在当前流中写入，side 是同设备的另一条流
+def reduce_on_side(x, side):
+    producer = torch.cuda.current_stream(x.device)
+    side.wait_stream(producer)
+    with torch.cuda.stream(side):
+        y = x.sum()
+        x.record_stream(side)
+    return y  # 结果仍属于 side，调用方在使用前建立依赖
 ```
 
-### 4. 把 Watchdog 超时从「盲等 10 分钟」变成「秒级定位现场」
+`wait_stream` 让随后提交的工作等待生产流此前的工作。`record_stream` 让分配器知道另一条流还可能使用这块存储。若调用方改回生产流消费 y，还要等 side 的结果，并保护 y 在新流上的生命周期。
 
-- 将 `TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC` 与 `TORCH_NCCL_ENABLE_MONITORING=1` 配合使用，同时打开 `TORCH_NCCL_DUMP_ON_TIMEOUT=1` 和 `TORCH_NCCL_TRACE_BUFFER_SIZE=2000`。
-- 一旦某个 rank 因 OOM 或 `SIGSEGV` 异常退出，协调层（TorchElastic / 调度 Agent）应在 5 秒内向同作业其余进程发送中止信号并归档故障前 10 秒的分配器统计与 Flight Recorder JSON，避免其余 1,023 张卡在屏障上干等 10 分钟浪费上万卡秒算力。
+若是手工管理的静态通信桶，分配器不会替应用阻止原地覆写。给每个槽位记录最后消费完成事件，下一次写入前核对。静态桶能减少变长申请，也会增加常驻量。只有在同一输入回放里看见收益，才值得承担这部分成本。
 
-验收标准：在 48 小时连续变长中训练压测中，全集群所有 rank 的 `num_alloc_retries == 0`、`inactive_split_bytes < 1.5 GiB`，且人工注入单卡 OOM 时，作业能在 30 秒内完成干净收敛与自动拉起恢复。
+## 从最小改动开始恢复
+
+若问题跟形状顺序走，先分桶，再单独试验可扩展段。若峰值本来就超限，优先处理输出头或激活。若某个 rank 已异常退出，按作业策略保全首个错误和同组进度，从可恢复的完整代次重启。盲目延长 Watchdog 会延后看见相同的失败。
+
+复测要回到原始的变长顺序与并发负载。对比最坏微批、重试增量、活跃与保留峰值、通信暴露时间和步时分布。还要验证重叠开启后张量与参考实现一致，故障重启没有跳过训练数据。
+
+[PyTorch CUDA 流与分配器](https://docs.pytorch.org/docs/2.15/notes/cuda.html) · [长窗口显存预算](#note/context) · [断点恢复对账](#note/resume)

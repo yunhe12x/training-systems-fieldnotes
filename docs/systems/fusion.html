@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#060a0f">
+  <title>壁仞训练环境如何排查 SwiGLU 融合误差 · 算子精度实验</title>
+  <meta name="description" content="用可重算的 CPU 反例追踪 SwiGLU 的非连续视图、地址偏移与跨 token 梯度，结合壁仞 Torch SUPA 和 Megatron 公开源码设计真卡排查与修复验收。">
+  <link rel="icon" href="../assets/logo.svg">
+  <link rel="stylesheet" href="../assets/deep-dive.css">
+  <link rel="stylesheet" href="fusion.css">
+  <script defer src="fusion.js"></script>
+</head>
+<body id="top">
+  <header class="deep-bar">
+    <div>
+      <a class="deep-brand" href="debugging.html"><img src="../assets/logo.svg" width="28" height="28" alt="">返回训练排障</a>
+      <nav aria-label="融合算子排障"><a href="#lab">复现</a><a href="#proof">证伪</a><a href="#backend">壁仞后端</a><a href="#repair">修复</a><a href="#replay">脚本</a></nav>
+    </div>
+  </header>
+  <main class="deep-wrap">
+    <article>
+      <header class="deep-hero">
+        <p class="eyebrow">Biren　/　SwiGLU　/　CPU replay</p>
+        <h1>改了第一个 token，<span>为什么第二个也变了？</span></h1>
+        <p class="deep-lead">给国产训练卡接入融合算子时，我会先问一个比 loss 差多少更具体的问题。只截取 MLP 中逐元素的 SwiGLU，前一行的输入有没有机会影响下一行？</p>
+        <p class="boundary">我参与过 <a href="precision.html">NV / PPU 异构训练的算子精度适配</a>。这里以壁仞环境为排查场景，给 CPU 程序主动注入行距错误。结果来自构造输入，未在壁仞真卡复现，不能据此归因于厂商。</p>
+      </header>
+      <section id="lab">
+        <div class="section-title"><h2>01　复现一次读错行</h2><a href="#replay">下载独立复算脚本 ↓</a></div>
+        <p>上游线性层把每个 token 的门控分支 G 和数值分支 U 放在同一行，各占 H 列。沿末维一分为二，得到两个形状都是 [T, H] 的视图。选一个输出，核对它到底读了哪两个数。</p>
+        <div class="plate" id="simulator" hidden>
+          <form id="options" aria-label="SwiGLU 算例输入">
+            <fieldset class="mode">
+              <legend>寻址方式</legend>
+              <label><input type="radio" name="mode" value="flat" checked><span>视图误按 H</span></label>
+              <label><input type="radio" name="mode" value="copy"><span>分别连续化</span></label>
+              <label><input type="radio" name="mode" value="stride"><span>按真实行距</span></label>
+            </fieldset>
+            <fieldset>
+              <legend>行数 T</legend>
+              <label><input type="radio" name="tokens" value="1"><span>1</span></label>
+              <label><input type="radio" name="tokens" value="2" checked><span>2</span></label>
+              <label><input type="radio" name="tokens" value="4"><span>4</span></label>
+            </fieldset>
+            <fieldset>
+              <legend>分支宽度 H</legend>
+              <label><input type="radio" name="width" value="7"><span>7</span></label>
+              <label><input type="radio" name="width" value="8" checked><span>8</span></label>
+              <label><input type="radio" name="width" value="9"><span>9</span></label>
+            </fieldset>
+            <label class="check"><input type="checkbox" id="constant">输入全设为 2</label>
+          </form>
+          <div class="bench">
+            <div class="addresses">
+              <div class="band"><b id="shape"></b><span>原存储 · 按元素编号</span></div>
+              <div class="map">
+                <div class="axis"><b>分支</b><small>起点</small><strong>首值</strong><span>应读</span><span>实读</span></div>
+                <div id="tiles"></div>
+              </div>
+              <p id="pitch"></p>
+            </div>
+            <div class="numbers">
+              <div class="band"><b id="probe"></b><span>参考值与实际值</span></div>
+              <div class="result"><span>参考</span><code id="ref-pair"></code><output id="ref-out"></output></div>
+              <div class="result"><span>实际</span><code id="test-pair"></code><output id="test-out"></output></div>
+              <div class="metric"><span>全部元素最大绝对误差</span><output id="max-error"></output></div>
+              <div class="metric"><span>U[0,0] 加 2 后，ΔY[1,0]</span><output id="change"></output></div>
+              <div class="metric"><span>跨行梯度 ∂Y[1,0] / ∂U[0,0]</span><output id="leak"></output></div>
+            </div>
+          </div>
+          <p id="verdict" role="status" aria-live="polite"></p>
+        </div>
+        <noscript>默认反例 T = 2、H = 8。参考输出 5.284782，错误输出 −0.537883。下方提供完整推导和 Python 脚本。</noscript>
+        <p class="hint">先切换到单行，再回到双行并勾选「输入全设为 2」。四行时仍观察第二行，最大误差覆盖整张输出。G0 表示第 0 行的门控分支，图里只画各段首元素。下文算式都使用初始设置。</p>
+        <h3>同一个形状，两种行距</h3>
+        <p>在多模态预训练里，T 可以是打包后的 token 数，H 是当前张量并行分片上每支的宽度。先固定线性层输出 X，把偏置视为已加，排除加权、通信和随机性。此处采用每行前后两半的布局，若模型采用交错排列，要先改拆分规则。</p>
+        <div class="equations" aria-label="按元素计的地址公式">
+          <div><span>输入视图</span><code>G = X[:, :H]　 U = X[:, H:]</code></div>
+          <div><span>逻辑计算</span><code>Y[t,j] = SiLU(G[t,j]) × U[t,j]</code></div>
+          <div><span>正确位置</span><code>G @ 2Ht+j　 U @ 2Ht+H+j</code></div>
+          <div class="bad"><span>错误位置</span><code>G @ Ht+j　 U @ Ht+H+j</code></div>
+        </div>
+        <p>默认 H = 8，从 0 开始编号。第二行第一列本该读 X 的第 16 和 24 号元素，却读到了 8 和 16。两个位置都落在原存储内，检查越界无法发现。只测 T = 1 时，行号恒为 0，两个地址公式自然一致。</p>
+        <p>真实计算图可以从 Megatron-LM core_v0.14.0 的 <a href="https://github.com/NVIDIA/Megatron-LM/blob/23e00ed0963c35382dfe8a5a94fb3cda4d21e133/megatron/core/transformer/mlp.py#L127-L188">MLP.forward · L127–188 ↗</a> 对照融合与拆分分支，再读 <a href="https://github.com/NVIDIA/Megatron-LM/blob/23e00ed0963c35382dfe8a5a94fb3cda4d21e133/megatron/core/fusions/fused_bias_swiglu.py#L16-L26">swiglu · L16–26 ↗</a>。PyTorch 的 <a href="https://docs.pytorch.org/docs/stable/tensor_view.html">视图说明</a>解释了 chunk 共享存储的语义。这里的错误由实验代码引入。</p>
+      </section>
+      <section id="proof">
+        <h2>02　证明哪条依赖不该存在</h2>
+        <p>对这个逐元素子图，雅可比矩阵在 token 维度上按行分块。改动 U[0,0]，其他行的输出必须不动。若把探针放到包含跨 token 注意力的整层，这个不变量就不成立。</p>
+        <div class="split">
+          <div>
+            <h3>前向只改一个数</h3>
+            <p>固定 G[1,0] = 2、U[1,0] = 3。正确输出是 3 × SiLU(2)。错误路径是 2 × SiLU(U[0,0])。把 U[0,0] 从 −1 改成 +1。</p>
+            <code class="formula">ΔY₁ = 2 × (SiLU(1) − SiLU(−1)) = 2</code>
+            <p>因为 SiLU(x) = xσ(x)，而 σ(1) + σ(−1) = 1。这个量有确定的方向和大小，可以直接预测第二行的变化。</p>
+          </div>
+          <div>
+            <h3>反向只给一个位置梯度</h3>
+            <p>把上游 dY 全置零，只有 dY[1,0] = 1。正确路径中 dU[0,0] 必须为 0。对错误读入的函数求导，令 p = σ(−1)。</p>
+            <code class="formula">dU₀ = 2p × (1 − (1 − p)) = 2p² ≈ 0.144659</code>
+            <p>把所有输入换成 2，前向逐元素误差归零，错误梯度却变成 2.181568。对照 <a href="https://github.com/NVIDIA/Megatron-LM/blob/23e00ed0963c35382dfe8a5a94fb3cda4d21e133/megatron/core/fusions/fused_bias_swiglu.py#L55-L69">swiglu_back · L55–69 ↗</a> 可以检查两个分支梯度的拼接顺序。</p>
+          </div>
+        </div>
+        <div class="callout"><strong>自己对自己的数值微分也能通过</strong><p>脚本对实际执行的函数求导，再用中心差分核验。错误前向和对应的错误反向可以完全自洽。所以还要与独立的逐行参考比较。真卡若反向另写了内核，它未必沿用同一错误，需分别留取 dG、dU，不能从前向结果直接推断。</p></div>
+        <h3>相同的漂移，哪些解释能被排除？</h3>
+        <dl class="diagnostics">
+          <div><dt>低精度近似</dt><dd>冻结同一份 X，先做输入量化再转 FP64 参考，用同一组代表值比较后端的 FP32 与 BF16。若只切换无关行就有稳定响应，单点舍入无法单独解释。若精度切换也换了内核，先查两次实际分派。</dd></div>
+          <div><dt>向量尾部掩码</dt><dd>按候选向量宽度 V 测 V−1、V、V+1，分别统计首列、末列和整行。这里取 V = 8 作示意，三种宽度都在第二行首列失败。真卡还要从实现或轨迹确认实际分块，不能由这个算例推断向量宽度。</dd></div>
+          <div><dt>忽略输入行距</dt><dd>固定相同的逻辑值，比较共享存储、显式拷贝和传真实行距三条路径。再把父张量行距从 2H 改成 2H+3，填入可辨认的有限哨兵。若输出随填充值变化，能进一步判断哪一路地址使用了错误步长。</dd></div>
+          <div><dt>异步写入或别名</dt><dd>拷贝还会改变地址、生命周期和执行时序。比较同流独占缓冲、同布局加显式依赖、原并发路径。只在并发时失败就追生产者完成事件、缓冲复用与原地写。连续化后恢复仅是线索。</dd></div>
+        </dl>
+      </section>
+      <section id="backend">
+        <h2>03　在壁仞环境中，怎么证明跑的是哪条路径？</h2>
+        <p>先把现场使用的产品代次和发行包写清。<a href="https://www.birentech.com/news/z7mnt0q87wmvhpfshy0fumoi/">壁仞官方介绍</a>说明了 TorchSUPA 的 PyTorch 接入方式。下列源码对照固定为公开仓库 <a href="https://github.com/BIRENSUPA/torch-supa/tree/f79c0e7f07938c3636a7b0c8d16de96a71f57ab1">BIRENSUPA/torch-supa · f79c0e7</a>，适用范围以该版本 BR2xx 说明为准。其他版本要重新核对，不能由设备名称推出实际分派。</p>
+        <ol class="trace">
+          <li>
+            <h3>先保存第一次偏离前的父张量</h3>
+            <p>记录板卡型号、驱动、SUPA SDK、SUDA、Torch SUPA wheel、PyTorch 和模型提交，连同编译参数、缓存标识与镜像摘要一起保存。按兼容发行组做版本回退。<a href="https://github.com/BIRENSUPA/torch-supa/blob/f79c0e7f07938c3636a7b0c8d16de96a71f57ab1/README.md#L36-L46">发行组合 · L36–46 ↗</a></p>
+            <p>固定同一权重和微批，把 FC1 输出、偏置、SwiGLU 输出、FC2 输入、上游梯度按层和 rank 配对。若 FC1 已不同，先用同一份 FC1 输出喂两条分支。保存生成视图之前的 X、切片配方、shape、stride、storage_offset、dtype、是否共享底层存储。单独导出 G/U 再加载，很容易丢失原来的别名关系。</p>
+          </li>
+          <li>
+            <h3>拆成三个调用层次，逐个换回</h3>
+            <p>先用同设备 eager 的 chunk、SiLU 和乘法对照高精度参考，再单独替换模型的融合入口，最后接回图编译路径。保持相同父张量、偏置和 dY。第一条已经错，就分别测 SiLU 和乘法；只在第二条错，检查融合入口接收的是整块 X 还是两个视图；只在第三条错，检查图重写、缓存复用和生成的索引。</p>
+            <p><a href="https://github.com/BIRENSUPA/torch-supa/blob/f79c0e7f07938c3636a7b0c8d16de96a71f57ab1/test/test_activation_silu_kernel.py#L23-L60">SiLU 的形状与反向用例 · L23–60 ↗</a> 提供单算子对照。<a href="https://github.com/BIRENSUPA/torch-supa/blob/f79c0e7f07938c3636a7b0c8d16de96a71f57ab1/docs/sphinx/source/torch_supa_op_dispatch_debug.rst#L15-L26">PrivateUse1 注册说明 · L15–26 ↗</a> 与 <a href="https://github.com/BIRENSUPA/torch-supa/blob/f79c0e7f07938c3636a7b0c8d16de96a71f57ab1/torch_supa/_inductor/__init__.py#L14-L34">Inductor 后端注册 · L14–34 ↗</a> 对应不同入口。若融合算子只接受整块 X，连续化两个视图改变了调用接口，不能作为同一内核已修好的证据。</p>
+          </li>
+          <li>
+            <h3>从未融合的乘法理解行距在哪里生效</h3>
+            <p>沿 <a href="https://github.com/BIRENSUPA/torch-supa/blob/f79c0e7f07938c3636a7b0c8d16de96a71f57ab1/torch_supa/csrc/aten/ops/kernels/elementwise/BinaryMulKernel.cu#L24-L43">mul_stub · L24–43 ↗</a> 找到 TensorIterator。<a href="https://github.com/BIRENSUPA/torch-supa/blob/f79c0e7f07938c3636a7b0c8d16de96a71f57ab1/torch_supa/csrc/aten/ops/kernels/elementwise/CUDALoops.cuh#L806-L854">无额外类型转换的分支 · L806–854 ↗</a> 会检查迭代器的连续性，连续才进入这里的向量化入口。其他路径还包括特化分支和按索引计算偏移的通用实现。</p>
+            <p>对照 <a href="https://github.com/BIRENSUPA/torch-supa/blob/f79c0e7f07938c3636a7b0c8d16de96a71f57ab1/torch_supa/csrc/aten/ops/kernels/elementwise/OffsetCalculator.cuh#L35-L69">OffsetCalculator.get · L35–69 ↗</a> 和 <a href="https://github.com/BIRENSUPA/torch-supa/blob/f79c0e7f07938c3636a7b0c8d16de96a71f57ab1/torch_supa/csrc/aten/ops/kernels/elementwise/OffsetCalculator.cuh#L157-L180">两种偏移构造 · L157–180 ↗</a>。同一逻辑坐标对不同操作数使用不同 stride。对字节指针和类型指针要分别确认单位。这个公开实现是排查参照，真正的融合内核可能完全绕过它。</p>
+          </li>
+          <li>
+            <h3>把执行轨迹和输出逐一配对</h3>
+            <p>先预热，再分别采集原始形状、连续化、按行距三个候选的一次前后向。该版本的 <a href="https://github.com/BIRENSUPA/torch-supa/blob/f79c0e7f07938c3636a7b0c8d16de96a71f57ab1/test/test_profiler.py#L124-L150">Profiler 示例 · L124–150 ↗</a> 先查看 supported_activities，包含 CPU 与 SUPA 的例子标有跳过条件。先在现场确认活动类别可用，再记录设备事件、拷贝与算子名称。仅凭 Python 函数名或一次耗时下降无法证明融合。</p>
+            <p>若相同形状下先跑连续布局再切视图才失败，反序执行并对照全新进程。记录重编译次数与代码标识，检查缓存键是否漏掉行距、偏移对齐条件或输入别名。若开启采集就不再失败，退回轻量的边界快照，单独复核流依赖。</p>
+          </li>
+        </ol>
+        <h3>交给后端同学的最小探针</h3>
+        <p>下面是用于现场接入的 PyTorch 代码片段。传入已经位于设备上的二维父张量，run_x 代表待测的完整子图，从切分到相乘都在其内。对同一个输入分别调用参考和待测入口。实际厂商入口由现场版本决定。</p>
+        <div class="code-block">
+          <div class="code-head">PyTorch　/　真卡取证模板，未在此环境执行</div>
+          <pre><code>import torch
+
+def eager(x):
+    g, u = x.chunk(2, dim=-1)
+    return torch.nn.functional.silu(g) * u
+
+def probe(x, run_x):
+    x = x.detach().requires_grad_(True)
+    assert x.ndim == 2 and x.shape[0] &gt;= 2 and x.shape[1] % 2 == 0
+    h = x.shape[1] // 2
+    for part in (x, *x.chunk(2, dim=-1)):
+        print(part.shape, part.stride(), part.storage_offset(), part.dtype)
+    y = run_x(x)
+    dy = torch.zeros_like(y)
+    dy[1, 0] = 1
+    dx, = torch.autograd.grad(y, x, dy)
+    return y.detach(), dx.detach(), dx[0, h].detach()</code></pre>
+        </div>
+        <p>在编译区外记录元数据，避免打印造成图断开。标量读回与完整张量对比放到计时区外。对前向另建同布局副本，只改 X[0,H]，核对第二行。若反向落在另一个自定义算子，还要独立注入稠密 dY，检查分支拼接和累加。</p>
+      </section>
+      <section id="repair">
+        <h2>04　先保住下一步更新，再决定怎么修</h2>
+        <p>若训练中已出现可复现的跨行依赖，先停止推进受影响的任务，保留问题批次、编译产物和最近一次验证通过的检查点。标记可疑区间，不把后续权重当作干净起点。所有 rank 统一切换已验证路径，从同一边界恢复并核对数据游标和优化器状态。</p>
+        <dl class="diagnostics">
+          <div><dt>局部退回拆分实现</dt><dd>优先只关闭问题子图的融合，保留其他稳定路径。若外层编译又把它合回去，就隔离该子图并重新查设备轨迹。代价是额外中间张量和内核启动，需测整步暴露的时间。</dd></div>
+          <div><dt>两路分别连续化</dt><dd>适合已经接收两个张量、且连续路径通过前反向验证的入口。若两路都要拷贝，数据量为 2THb 字节，读写合计 4THb。T = H = 4096、每元素 2 字节时，两份副本共 64 MiB，逻辑读写 128 MiB。实际显存峰值和总线流量要实测。</dd></div>
+          <div><dt>保留打包布局</dt><dd>整块 X 的专用路径按父张量行距寻址第二行。对分视图入口，分别传入 G/U 的行列步长。快速路径要同时验证所有操作数、输出布局、向量对齐和尾部条件。条件不满足时走已验证的通用实现。</dd></div>
+          <div><dt>修正反向与特化条件</dt><dd>按各自步长读取 dY 与缓存的激活。若 dX 是新申请的连续张量，用 dX 自己的布局写回。重复读取同一位置时要按计算语义累加。将布局前提加入编译守卫，改变规则后验证旧缓存失效。</dd></div>
+        </dl>
+        <div class="code-block">
+          <div class="code-head">索引伪代码　/　每个操作数独立寻址</div>
+          <pre><code># pG / pU 已经指向视图的首个元素，步长按元素计
+g = pG[t * sg_row + j * sg_col]
+u = pU[t * su_row + j * su_col]
+pY[t * sy_row + j * sy_col] = silu(g) * u</code></pre>
+        </div>
+        <p>若拿到的是存储基址，还要计入 storage_offset。若拿到的指针已经指向视图首元素，再加一次就会重复偏移。扁平化多维输入前也要证明折叠维度的步长兼容。参见 <a href="https://docs.pytorch.org/docs/stable/storage">PyTorch 存储与偏移语义</a>。</p>
+        <h3>恢复融合前的三次验收</h3>
+        <ol class="accept">
+          <li><b>结构正确。</b>确定性、独立、有限值的逐元素子图先查跨行敏感性和梯度应为零的位置，再看逐元素绝对与相对误差。覆盖单行、多行、偏移切片、非单位列步长、尾部、全常数及真实分片。按 dtype 和局部参考设预算，单独报告 NaN 与 Inf。</li>
+          <li><b>训练结果可复核。</b>同一批数据和 dY 下对比激活、两个输入梯度、FC1 权重梯度和一次优化器更新，再接入 TP 通信与重计算。做一次恢复重放。若只在多卡失败，回查分片拼接顺序与同步边界。</li>
+          <li><b>收益覆盖代价。</b>固定有效 token 数、并行度和精度，分别测拆分、拷贝、修复融合。区分首次编译与预热后的步时，记录有效 token/s、步时分位数、峰值显存与额外拷贝。先小范围放量，出现结构错误立即回退。</li>
+        </ol>
+      </section>
+      <section id="replay">
+        <div class="section-title"><h2>05　独立复算 54 种组合</h2><a href="check_fusion.py" download>下载 check_fusion.py ↓</a></div>
+        <p>只需 Python 3.9 及以上版本的标准库。默认输入采用 G[t,j] = 1 + t + j/16，U[t,j] = 4t − 1 − j/16。脚本按行切片构造独立参考，对每个输入元素用步长 10⁻⁵ 做中心差分。浏览器展示同一构造的 JavaScript 计算。</p>
+        <pre><code>python check_fusion.py
+python check_fusion.py --json</code></pre>
+        <div class="code-block">
+          <div class="code-head">CPU　/　T = 2，H = 8　/　运行结果节选</div>
+          <pre><code>flat   constant=False reads=(8, 16) ref=+5.284782 y=-0.537883 delta=+2.000000 dU0=+0.144659
+flat   constant=True  reads=(8, 16) ref=+3.523188 y=+3.523188 delta=+4.332922 dU0=+2.181568
+copy   constant=False reads=(16, 24) ref=+5.284782 y=+5.284782 delta=+0.000000 dU0=+0.000000
+stride constant=False reads=(16, 24) ref=+5.284782 y=+5.284782 delta=+0.000000 dU0=+0.000000</code></pre>
+        </div>
+        <p>3 种行数 × 3 种宽度 × 3 种寻址 × 2 种输入。脚本通过表示预期错误被检测到，且修复路径符合参考。它不测试真实设备的线程调度、编译行为或运行性能。</p>
+      </section>
+      <footer class="next-chapters"><a href="debugging.html">← 训练排障</a><a href="precision.html">算子精度与版本交付</a><a href="parity.html">JAX 与 PyTorch 对齐 ↗</a><a href="#top">回到顶部 ↑</a></footer>
+    </article>
+  </main>
+</body>
+</html>
